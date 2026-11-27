@@ -17,9 +17,3 @@ dependencies = [
     "zstandard>=0.25.0",
 ]
 
-[project.scripts]
-chessbot = "chessbot:main"
-
-[build-system]
-requires = ["uv_build>=0.12.1,<0.13.0"]
-build-backend = "uv_build"
