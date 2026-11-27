@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+data/
+checkpoints/
+runs/
+analysis/
+old_v1/
+*.pt
+*.u8
+*.i32
+*.f4
+*.zst
+*.pgn
