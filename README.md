@@ -1,4 +1,4 @@
-# chessbot
+# Lapis engine
 
 A chess engine built from scratch with deep learning and tree search. A residual convolutional
 network, trained on millions of Lichess positions, predicts **which move to play** (policy) and
