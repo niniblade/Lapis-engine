@@ -411,7 +411,7 @@ class App:
             size, pygame.FULLSCREEN if self.fullscreen else 0)
         self.canvas = pygame.Surface((W, H))
         self._update_view()
-        pygame.display.set_caption("chessbot — analysis board")
+        pygame.display.set_caption("lapis engine — analysis board")
         self.fonts = {
             "title": pygame.font.SysFont("dejavusans", 21, bold=True),
             "h": pygame.font.SysFont("dejavusans", 18, bold=True),
@@ -1425,7 +1425,7 @@ class App:
         for i in range(52):
             pygame.draw.line(s, mix(SURF, BG0, i / 52), (0, i), (W, i))
         pygame.draw.line(s, mix(BORDER, CYAN, 0.35), (0, 52), (W, 52), 1)
-        s.blit(self.fonts["title"].render("chessbot", True, TXT), (16, 6))
+        s.blit(self.fonts["title"].render("lapis engine ", True, TXT), (16, 6))
         s.blit(self.fonts["xs"].render(
             "analysis board \u00b7 you play both sides \u00b7 ? keys", True, TXT3), (16, 30))
         pygame.draw.circle(s, GREEN if self.engine_on else TXT3, (150, 16), 4)
