@@ -6,7 +6,7 @@ network, trained on millions of Lichess positions, predicts **which move to play
 ahead. Includes a UCI engine, an evaluation framework with proper statistics, and an interactive
 analysis board.
 
-
+ ![analysis board](docs/gui.png)
 
 ## Results
 
