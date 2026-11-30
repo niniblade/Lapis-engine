@@ -13,9 +13,12 @@ def load_model(ckpt, device):
     return model
 
 
-def make_mover(model, device, sims, c_puct):
-    """Returns f(board, temperature) -> move.  sims=0: raw policy.  sims>0: MCTS."""
-    mcts = MCTS(model, device, sims, c_puct) if sims > 0 else None
+def make_mover(model, device, sims, c_puct, search="simple", batch_size=16):
+    """Returns f(board, temperature) -> move.  sims=0: raw policy.  sims>0: MCTS.
+    search: "simple" (original MCTS) or "batched" (batched leaf evaluation).
+    """
+    mcts = (MCTS(model, device, sims, c_puct, batch_size=batch_size, batched=(search == "batched"))
+            if sims > 0 else None)
 
     @torch.inference_mode()
     def mover(board, temperature):
@@ -108,9 +111,12 @@ def main():
     ap.add_argument("--skill", type=int, default=0)
     ap.add_argument("--games", type=int, default=10)
     ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--search", choices=["simple", "batched"], default="simple",
+                    help="search mode: simple (original MCTS) or batched (batched leaf eval)")
+    ap.add_argument("--batch-size", type=int, default=16, help="leaves per network call (batched)")
     args = ap.parse_args()
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    mover = make_mover(load_model(args.ckpt, device), device, args.sims, args.cpuct)
+    mover = make_mover(load_model(args.ckpt, device), device, args.sims, args.cpuct, args.search, args.batch_size)
     (vs_human if args.vs == "human" else vs_stockfish)(mover, args)
 
 

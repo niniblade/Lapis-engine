@@ -1,19 +1,24 @@
 """Analysis board.
-Run:  uv run python -m chessbot.gui                          # model + live MCTS analysis
-      uv run python -m chessbot.gui --sims 0                 # raw policy only
-      uv run python -m chessbot.gui --engine random          # no torch needed
+
+Usage
+  uv run python -m chessbot.gui2 --ckpt checkpoints/best.pt --sims 400
+  uv run python -m chessbot.gui2 --sims 0            # raw policy only
+  uv run python -m chessbot.gui2 --engine random     # no torch needed
+  uv run python -m chessbot.gui2 --sims 800 --search batched   # needs fixed search.py
 
 Manual by default: you play BOTH sides. The engine is a tool you reach for:
   Space / Best button  -> bot plays the best move for the side to move (one shot)
   E / Engine switch    -> continuous background analysis on/off
-  1..4 / Off-W-B-Both  -> autoplay: bot takes over that side whenever analysis finishes
+  1..4 / Off-W-B-Both  -> autoplay: bot takes over that side when analysis finishes
 Left/Right/Home/End navigate history; playing from the past truncates the future.
-F flip · A arrows · M mute · N new · U undo · C copy FEN · V load FEN · P copy PGN · ? help
+F flip · A arrows · M mute · N new · U undo · C copy FEN · V load FEN · P copy PGN
+F11 fullscreen · ? help
 """
 import argparse
 import datetime
 import io
 import math
+import sys
 import threading
 import time
 from pathlib import Path
@@ -70,7 +75,7 @@ def mix(c0, c1, t):
 
 # ------------------------------------------------------------------ sound ---
 class Sounds:
-    """Synthesized board sounds — no assets. Master mute kills everything."""
+    """Synthesized board sounds -- no assets. Master mute kills everything."""
 
     def __init__(self):
         self.ok = False
@@ -101,12 +106,14 @@ class Sounds:
             for w in ws:
                 out[:len(w)] += w
             return out
+
         def mk(w):
             a = (np.clip(w, -1, 1) * 32000).astype(np.int16)
-            cfg = pygame.mixer.get_init()      # (freq, size, channels) ACTUALLY opened
+            cfg = pygame.mixer.get_init()      # (freq, size, channels) actually opened
             if cfg and cfg[2] == 2:
-                a = np.column_stack((a, a))    # duplicate mono into L and R
+                a = np.column_stack((a, a))    # mono -> L/R
             return pygame.sndarray.make_sound(a)
+
         move = tone(210, 0.07, 0.018, 0.55, noise=0.22)
         cap = add(tone(130, 0.12, 0.03, 0.7, noise=0.4),
                   tone(90, 0.1, 0.025, 0.4, delay=0.035))
@@ -116,9 +123,13 @@ class Sounds:
         ill = 0.25 * np.sign(np.sin(2 * np.pi * 110 * t[:int(sr * 0.09)])) * np.exp(
             -t[:int(sr * 0.09)] / 0.04)
         tick = tone(1200, 0.025, 0.008, 0.18)
-        self.bank = {"move": mk(move), "capture": mk(cap),
-                     "castle": mk(add(move, tone(210, 0.07, 0.018, 0.5, noise=0.2, delay=0.06))),
-                     "check": mk(chk), "end": mk(end), "illegal": mk(ill), "tick": mk(tick)}
+        self.bank = {
+            "move": mk(move),
+            "capture": mk(cap),
+            "castle": mk(add(move, tone(210, 0.07, 0.018, 0.5, noise=0.2, delay=0.06))),
+            "check": mk(chk), "end": mk(end), "illegal": mk(ill), "tick": mk(tick),
+        }
+
     def play(self, name):
         if self.ok and not self.muted and name in self.bank:
             self.bank[name].play()
@@ -136,6 +147,7 @@ class Sounds:
 class RandomEngine:
     name = "random · no model"
     mcts = None
+    search = "simple"
 
     def policy(self, board):
         m = legal_mask(board).astype(np.float64)
@@ -146,7 +158,7 @@ class RandomEngine:
 
 
 class ModelEngine:
-    def __init__(self, ckpt, sims, cpuct):
+    def __init__(self, ckpt, sims, cpuct, search="simple"):
         import torch
         from .model import build_model
         from .search import MCTS
@@ -155,6 +167,7 @@ class ModelEngine:
         self.model = build_model().to(self.device).eval()
         self.model.load_state_dict(torch.load(ckpt, map_location=self.device)["model"])
         self.sims, self.cpuct = sims, cpuct
+        self.search = search
         self.mcts = MCTS(self.model, self.device, sims, cpuct) if sims > 0 else None
         self.name = f"{Path(ckpt).name} @ {self.device}"
 
@@ -174,15 +187,18 @@ class ModelEngine:
 
 
 class Analyzer:
-    """Background MCTS for one position; generation counter cancels stale work."""
+    """Background MCTS for one position; generation counter cancels stale work.
+    `batched` is forwarded to MCTS.search -- this is what makes --search work."""
 
-    def __init__(self, mcts):
+    def __init__(self, mcts, batched=False):
         self.mcts = mcts
+        self.batched = batched
         self.gen = 0
         self.cursor = 0
         self.snap = None
         self.root = None
-        self.state = "idle"          # idle | running | done
+        self.state = "idle"          # idle | running | done | error
+        self.err = None
 
     def start(self, board, cursor):
         from .search import summarize
@@ -191,7 +207,7 @@ class Analyzer:
         self.gen += 1
         gen = self.gen
         self.cursor = cursor
-        self.snap, self.root, self.state = None, None, "running"
+        self.snap, self.root, self.state, self.err = None, None, "running", None
         b = board.copy()
 
         def progress(root, done):
@@ -200,7 +216,14 @@ class Analyzer:
                                  total=self.mcts.sims, finished=False)
 
         def run():
-            root = self.mcts.search(b, stop=lambda: gen != self.gen, progress=progress)
+            try:
+                root = self.mcts.search(b, stop=lambda: gen != self.gen,
+                                        progress=progress, batched=self.batched)
+            except Exception as exc:                      # never leave state="running"
+                if gen == self.gen:
+                    self.err = f"{type(exc).__name__}: {exc}"
+                    self.state = "error"
+                return
             if gen == self.gen:
                 if self.snap is None:
                     self.snap = dict(summarize(b, root, self.mcts.sims), gen=gen,
@@ -213,7 +236,7 @@ class Analyzer:
 
     def cancel(self):
         self.gen += 1
-        self.snap, self.root, self.state = None, None, "idle"
+        self.snap, self.root, self.state, self.err = None, None, "idle", None
 
     @property
     def finished(self):
@@ -234,14 +257,15 @@ class Button:
             bg = mix(CYAN, (255, 255, 255), 0.12 if hov else 0)
             fg = (10, 16, 18)
         elif self.kind == "toggle" and self.active:
-            bg = mix(SURF2, CYAN, 0.28 if not hov else 0.4)
+            bg = mix(SURF2, CYAN, 0.4 if hov else 0.28)
             fg = CYAN
         else:
             bg = mix(SURF2, BORDER, 0.6 if hov else 0)
             fg = TXT if self.enabled else TXT3
         pygame.draw.rect(s, bg, self.r, border_radius=8)
-        pygame.draw.rect(s, mix(BORDER, CYAN, 0.5) if (self.kind == "toggle" and self.active)
-                         else BORDER, self.r, 1, border_radius=8)
+        edge = (mix(BORDER, CYAN, 0.5) if (self.kind == "toggle" and self.active)
+                else BORDER)
+        pygame.draw.rect(s, edge, self.r, 1, border_radius=8)
         f = fonts["s"] if self.small else fonts["m"]
         t = f.render(self.text, True, fg)
         s.blit(t, t.get_rect(center=self.r.center))
@@ -250,7 +274,8 @@ class Button:
 class Slider:
     def __init__(self, rect, label, lo, hi, val, step, fmt, live=True):
         self.r = pygame.Rect(rect)
-        self.label, self.lo, self.hi, self.val = label, lo, hi, val
+        self.label, self.lo, self.hi = label, lo, hi
+        self.val = max(lo, min(hi, val))
         self.step, self.fmt, self.live = step, fmt, live
         self.dragging = False
 
@@ -269,8 +294,8 @@ class Slider:
         tr = self.track()
         pygame.draw.rect(s, BORDER, tr, border_radius=3)
         t = (self.val - self.lo) / (self.hi - self.lo)
-        fill = pygame.Rect(tr.x, tr.y, int(tr.w * t), tr.h)
-        pygame.draw.rect(s, CYAN, fill, border_radius=3)
+        pygame.draw.rect(s, CYAN, pygame.Rect(tr.x, tr.y, int(tr.w * t), tr.h),
+                         border_radius=3)
         cx = tr.x + int(tr.w * t)
         hov = self.dragging or self.r.collidepoint(mouse)
         pygame.draw.circle(s, mix(CYAN, (255, 255, 255), 0.25 if hov else 0),
@@ -302,7 +327,8 @@ class Switch:
 class Stepper:
     def __init__(self, rect, label, lo, hi, val):
         self.r = pygame.Rect(rect)
-        self.label, self.lo, self.hi, self.val = label, lo, hi, val
+        self.label, self.lo, self.hi = label, lo, hi
+        self.val = max(lo, min(hi, val))
         self.minus = pygame.Rect(self.r.right - 100, self.r.y, 30, 30)
         self.plus = pygame.Rect(self.r.right - 30, self.r.y, 30, 30)
 
@@ -331,9 +357,11 @@ class Segmented:
         pygame.draw.rect(s, BORDER, self.r, 1, border_radius=8)
         for i, (c, (label, _)) in enumerate(zip(self.cells, self.options)):
             if i == self.idx:
-                pygame.draw.rect(s, mix(SURF2, CYAN, 0.35), c.inflate(-2, -2), border_radius=7)
+                pygame.draw.rect(s, mix(SURF2, CYAN, 0.35), c.inflate(-2, -2),
+                                 border_radius=7)
             elif c.collidepoint(mouse):
-                pygame.draw.rect(s, mix(SURF2, BORDER, 0.5), c.inflate(-2, -2), border_radius=7)
+                pygame.draw.rect(s, mix(SURF2, BORDER, 0.5), c.inflate(-2, -2),
+                                 border_radius=7)
             t = fonts["s"].render(label, True, CYAN if i == self.idx else TXT2)
             s.blit(t, t.get_rect(center=c.center))
 
@@ -343,7 +371,8 @@ class Segmented:
 
 
 # ------------------------------------------------------------------ pieces --
-GLYPH = {"P": "\u2659", "N": "\u2658", "B": "\u2657", "R": "\u2656", "Q": "\u2655", "K": "\u2654"}
+GLYPH = {"P": "\u2659", "N": "\u2658", "B": "\u2657",
+         "R": "\u2656", "Q": "\u2655", "K": "\u2654"}
 
 
 def load_pieces(fonts):
@@ -406,8 +435,8 @@ class App:
         if args.engine == "random":
             self.engine = RandomEngine()
         else:
-            self.engine = ModelEngine(args.ckpt, args.sims, args.cpuct)
-        self.analyzer = Analyzer(self.engine.mcts)
+            self.engine = ModelEngine(args.ckpt, args.sims, args.cpuct, args.search)
+        self.analyzer = Analyzer(self.engine.mcts, self.engine.search == "batched")
 
         # board / history state
         self.start_board = chess.Board()
@@ -435,6 +464,7 @@ class App:
         self.probs, self.raw_tops = None, []
         self.legal_targets = []
         self.handled_gen = -1
+        self.err_gen = -1
         self.moves_scroll = 0
         self.thumb_drag = False
         self.graph_drag = False
@@ -444,12 +474,14 @@ class App:
         # widgets — header
         y, h, gap = 10, 32, 8
         x = W - 12
+
         def hb(w, text, kind="ghost"):
             nonlocal x
             x -= w
             b = Button((x, y, w, h), text, kind, small=True)
             x -= gap
             return b
+
         self.b_help = hb(34, "?")
         self.b_sound = hb(40, "\u266a", "toggle")
         self.b_sound.active = self.sounds.ok and not self.sounds.muted
@@ -470,14 +502,15 @@ class App:
         nx += 128
         self.sw_engine = Switch((nx, NAV_Y, 112, 36), "Engine", self.engine_on)
         nx += 122
-        self.seg_auto = Segmented((nx, NAV_Y, 196, 36),
-                                  [("Off", "off"), ("W", "white"), ("B", "black"), ("Both", "both")])
+        self.seg_auto = Segmented(
+            (nx, NAV_Y, 196, 36),
+            [("Off", "off"), ("W", "white"), ("B", "black"), ("Both", "both")])
 
         # widgets — controls card
         cw = (PW - 36) // 2
         cx0, cx1 = PX + 12, PX + 24 + cw
         r1, r2, r3 = CTRL_R.y + 14, CTRL_R.y + 66, CTRL_R.y + 118
-        self.sl_sims = Slider((cx0, r1, cw, 34), "Sims", 50, max(1600,args.sims),
+        self.sl_sims = Slider((cx0, r1, cw, 34), "Sims", 50, max(1600, args.sims),
                               max(50, args.sims), 50, "{:.0f}", live=False)
         self.sl_cpuct = Slider((cx1, r1, cw, 34), "c-puct", 0.5, 4.0,
                                args.cpuct, 0.1, "{:.1f}", live=False)
@@ -492,17 +525,7 @@ class App:
         self.t0 = time.time()
         self.position_changed()
 
-    # ------------------------------------------------------------ helpers --
-    def toast(self, text, color=TXT):
-        self.toasts.append([text, time.time(), color])
-        self.toasts = self.toasts[-3:]
-
-    def sq_rect(self, sq):
-        f, r = chess.square_file(sq), chess.square_rank(sq)
-        c = 7 - f if self.flipped else f
-        rr = r if self.flipped else 7 - r
-        return pygame.Rect(BX + c * SQ, BY + rr * SQ, SQ, SQ)
-    
+    # ------------------------------------------------------------ view / util --
     def _update_view(self):
         sw, sh = self.screen.get_size()
         self.view_scale = min(sw / W, sh / H)
@@ -520,6 +543,17 @@ class App:
         self.screen = pygame.display.set_mode(
             size, pygame.FULLSCREEN if self.fullscreen else 0)
         self._update_view()
+
+    def toast(self, text, color=TXT):
+        self.toasts.append([text, time.time(), color])
+        self.toasts = self.toasts[-3:]
+
+    def sq_rect(self, sq):
+        f, r = chess.square_file(sq), chess.square_rank(sq)
+        c = 7 - f if self.flipped else f
+        rr = r if self.flipped else 7 - r
+        return pygame.Rect(BX + c * SQ, BY + rr * SQ, SQ, SQ)
+
     def sq_at(self, pos):
         x, y = pos
         if not (BX <= x < BX + BOARD and BY <= y < BY + BOARD):
@@ -542,6 +576,7 @@ class App:
             return self.board.turn
         return None
 
+    # ------------------------------------------------------------- history --
     def position_changed(self):
         self.cached_fen = None
         self.selected = None
@@ -606,7 +641,6 @@ class App:
         self.moves.pop()
         self.sans.pop()
         self.evals.pop()
-        self.jump(min(self.cursor, len(self.moves)))
         self.cursor = min(self.cursor, len(self.moves))
         self.board = self.start_board.copy()
         for mv in self.moves[:self.cursor]:
@@ -625,6 +659,7 @@ class App:
         self.push_move(cands[0])
         return True
 
+    # --------------------------------------------------------------- engine --
     def play_best(self):
         if self.game_over():
             self.toast("game is over", TXT2)
@@ -642,9 +677,20 @@ class App:
         self.toast("thinking\u2026", CYAN)
 
     def play_root(self):
+        """Play from the finished tree. Guards a zero-visit root (cancelled or
+        aborted search), where pick() with temperature>0 would divide by zero."""
         from .search import pick
-        mv = pick(self.analyzer.root, self.sl_temp.val)
-        self.push_move(mv)
+        root = self.analyzer.root
+        if root is None or not root.children or self.analyzer.cursor != self.cursor:
+            p = self.probs if self.probs is not None else self.engine.policy(self.board)
+            self.push_move(self.sample_policy(p))
+            return
+        total = sum(c.n for c in root.children.values())
+        if total == 0:
+            p = self.probs if self.probs is not None else self.engine.policy(self.board)
+            self.push_move(self.sample_policy(p))
+            return
+        self.push_move(pick(root, self.sl_temp.val))
 
     def sample_policy(self, p):
         t = self.sl_temp.val
@@ -679,6 +725,7 @@ class App:
     def commit_search_params(self):
         self.engine.rebuild(int(self.sl_sims.val), round(self.sl_cpuct.val, 2))
         self.analyzer.mcts = self.engine.mcts
+        self.analyzer.batched = self.engine.search == "batched"
         if self.engine.mcts is None:
             self.engine_on = False
             self.sw_engine.val = False
@@ -689,6 +736,7 @@ class App:
             if self.engine_on and not self.game_over():
                 self.analyzer.start(self.board, self.cursor)
 
+    # ------------------------------------------------------------ clipboard --
     def clipboard_put(self, text, label):
         if not self.clip_ok:
             self.toast("clipboard unavailable", AMBER)
@@ -738,6 +786,7 @@ class App:
         print(game, file=buf, end="\n\n")
         self.clipboard_put(buf.getvalue(), "PGN copied")
 
+    # -------------------------------------------------------------- scrolling --
     def ensure_moves_visible(self):
         row = (self.cursor - 1) // 2 if self.cursor > 0 else 0
         vis = (MOVES_R.h - 26) // 22
@@ -839,9 +888,10 @@ class App:
             self.promo = None
             return
 
-        # header
-        for b, fn in ((self.b_new, self.new_game), (self.b_flip, lambda: setattr(self, "flipped", not self.flipped)),
-                      (self.b_copyfen, self.copy_fen), (self.b_loadfen, self.load_fen),
+        for b, fn in ((self.b_new, self.new_game),
+                      (self.b_flip, lambda: setattr(self, "flipped", not self.flipped)),
+                      (self.b_copyfen, self.copy_fen),
+                      (self.b_loadfen, self.load_fen),
                       (self.b_pgn, self.copy_pgn),
                       (self.b_help, lambda: setattr(self, "overlay", "help"))):
             if b.r.collidepoint(pos):
@@ -854,8 +904,8 @@ class App:
                 self.toast("no audio device", AMBER)
             return
 
-        # nav row
-        for b, k in zip(self.nav_btns, (0, self.cursor - 1, self.cursor + 1, len(self.moves))):
+        for b, k in zip(self.nav_btns,
+                        (0, self.cursor - 1, self.cursor + 1, len(self.moves))):
             if b.r.collidepoint(pos):
                 self.jump(k)
                 return
@@ -870,20 +920,19 @@ class App:
                 self.set_autoplay(i)
                 return
 
-        # controls
         for sl in self.sliders:
             if sl.r.collidepoint(pos):
                 sl.dragging = True
                 self.active_slider = sl
                 sl.set_from_x(pos[0])
                 return
-        for st in (self.st_lines,):
-            if st.minus.collidepoint(pos):
-                st.val = max(st.lo, st.val - 1)
-                return
-            if st.plus.collidepoint(pos):
-                st.val = min(st.hi, st.val + 1)
-                return
+        st = self.st_lines
+        if st.minus.collidepoint(pos):
+            st.val = max(st.lo, st.val - 1)
+            return
+        if st.plus.collidepoint(pos):
+            st.val = min(st.hi, st.val + 1)
+            return
         if self.sw_arrows.pill().collidepoint(pos):
             self.sw_arrows.val = self.show_arrows = not self.show_arrows
             return
@@ -891,7 +940,6 @@ class App:
             self.sw_coords.val = self.show_coords = not self.show_coords
             return
 
-        # move list
         if MOVES_R.collidepoint(pos):
             sb = self.moves_scrollbar()
             if sb and sb["thumb"].collidepoint(pos):
@@ -900,13 +948,11 @@ class App:
             self.click_move_cell(pos)
             return
 
-        # eval graph
         if GRAPH_R.collidepoint(pos):
             self.graph_drag = True
             self.graph_jump(pos[0])
             return
 
-        # board
         sq = self.sq_at(pos)
         if sq is None or self.game_over():
             return
@@ -946,8 +992,6 @@ class App:
         self.mouse = pos
         if self.active_slider:
             self.active_slider.set_from_x(pos[0])
-            if self.active_slider.live:
-                pass
             return
         if self.drag_from is not None:
             dx, dy = pos[0] - self.drag_pos[0], pos[1] - self.drag_pos[1]
@@ -1016,11 +1060,7 @@ class App:
                         break
                     mv = index_to_move(int(i), self.board)
                     self.raw_tops.append((mv, float(self.probs[i]), self.board.san(mv)))
-            self.legal_targets = ([m for m in self.board.legal_moves
-                                   if m.from_square == self.selected]
-                                  if self.selected is not None else [])
 
-        # selection targets refresh
         self.legal_targets = ([m for m in self.board.legal_moves
                                if m.from_square == self.selected]
                               if self.selected is not None else [])
@@ -1029,7 +1069,11 @@ class App:
         if snap and snap.get("cursor") == self.cursor:
             self.evals[self.cursor] = snap["white_value"]
 
-        # finished search -> record + maybe play (once per generation)
+        if self.analyzer.state == "error" and self.analyzer.gen != self.err_gen:
+            self.err_gen = self.analyzer.gen
+            self.pending_best = False
+            self.toast("search failed: " + (self.analyzer.err or "?"), RED)
+
         if (self.analyzer.finished and self.analyzer.gen != self.handled_gen
                 and self.analyzer.cursor == self.cursor):
             self.handled_gen = self.analyzer.gen
@@ -1041,7 +1085,6 @@ class App:
             elif side is not None and self.board.turn == side and not self.game_over():
                 self.play_root()
 
-        # raw / random autoplay pacing
         side = self.autoplay_side()
         if (side is not None and self.engine.mcts is None and not self.game_over()
                 and self.board.turn == side and self.probs is not None
@@ -1049,7 +1092,6 @@ class App:
             self.next_random_bot = time.time() + 0.25
             self.push_move(self.sample_policy(self.probs))
 
-        # smooth eval bar
         target = self.current_eval()
         target = 0.0 if target is None else target
         self.disp_eval += (target - self.disp_eval) * min(1.0, dt * 8)
@@ -1092,16 +1134,17 @@ class App:
             for mv in self.legal_targets:
                 r = self.sq_rect(mv.to_square)
                 if self.board.piece_at(mv.to_square) or self.board.is_en_passant(mv):
-                    pygame.draw.circle(s, (20, 24, 30, 255), r.center, SQ // 2 - 5, 5)
+                    pygame.draw.circle(s, (20, 24, 30), r.center, SQ // 2 - 5, 5)
                 else:
                     pygame.draw.circle(s, (20, 24, 30), r.center, 9)
         if self.board.is_check():
             ksq = self.board.king(self.board.turn)
-            r = self.sq_rect(ksq)
-            ov = pygame.Surface((SQ, SQ), pygame.SRCALPHA)
-            for rad, a in ((SQ // 2, 70), (SQ // 3, 110), (SQ // 5, 160)):
-                pygame.draw.circle(ov, (*RED, a), (SQ // 2, SQ // 2), rad)
-            s.blit(ov, r.topleft)
+            if ksq is not None:
+                r = self.sq_rect(ksq)
+                ov = pygame.Surface((SQ, SQ), pygame.SRCALPHA)
+                for rad, a in ((SQ // 2, 70), (SQ // 3, 110), (SQ // 5, 160)):
+                    pygame.draw.circle(ov, (*RED, a), (SQ // 2, SQ // 2), rad)
+                s.blit(ov, r.topleft)
 
         for sq, pc in self.board.piece_map().items():
             if self.dragging and sq == self.drag_from:
@@ -1118,34 +1161,35 @@ class App:
                 s.blit(img, img.get_rect(center=self.mouse))
 
         if self.show_coords:
+            bottom_rank = 7 if self.flipped else 0
             for i in range(8):
                 file_ch = "abcdefgh"[7 - i if self.flipped else i]
                 rank_ch = str(i + 1 if self.flipped else 8 - i)
-                bottom_sq = chess.square(7 - i if self.flipped else i,
-                                         0 if self.flipped else 0)
+                bottom_sq = chess.square(7 - i if self.flipped else i, bottom_rank)
                 r = pygame.Rect(BX + i * SQ, BY + BOARD - SQ, SQ, SQ)
                 f, rk = chess.square_file(bottom_sq), chess.square_rank(bottom_sq)
                 col = LIGHT_SQ if (f + rk) % 2 == 0 else DARK_SQ
                 t = self.fonts["xs"].render(file_ch, True, col)
                 s.blit(t, (r.right - 12, r.bottom - 16))
-                left_sq = chess.square(0 if not self.flipped else 7,
-                                       7 - i if not self.flipped else i)
+                left_sq = chess.square(7 if self.flipped else 0,
+                                       i if self.flipped else 7 - i)
                 r2 = pygame.Rect(BX, BY + i * SQ, SQ, SQ)
                 f2, rk2 = chess.square_file(left_sq), chess.square_rank(left_sq)
                 col2 = LIGHT_SQ if (f2 + rk2) % 2 == 0 else DARK_SQ
                 t2 = self.fonts["xs"].render(rank_ch, True, col2)
                 s.blit(t2, (r2.x + 4, r2.y + 3))
 
-        # arrows
         if self.show_arrows:
             snap = self.analyzer.snap
             rows = (snap["rows"][:self.st_lines.val]
                     if snap and snap.get("cursor") == self.cursor and snap["rows"]
                     and snap.get("done", 0) > 0 else None)
             ov = pygame.Surface((BOARD, BOARD), pygame.SRCALPHA)
+
             def local(sq):
                 r = self.sq_rect(sq)
                 return (r.centerx - BX, r.centery - BY)
+
             if rows:
                 for i, r in enumerate(rows):
                     col = (*GREEN, 215) if i == 0 else (*BLUE, 130)
@@ -1159,7 +1203,6 @@ class App:
                     self.draw_arrow(ov, local(mv.from_square), local(mv.to_square), col, w)
             s.blit(ov, (BX, BY))
 
-        # promotion picker
         if self.promo:
             scrim = pygame.Surface((BOARD, BOARD), pygame.SRCALPHA)
             scrim.fill((10, 12, 18, 120))
@@ -1173,11 +1216,11 @@ class App:
                 img = self.pieces[key]
                 s.blit(img, img.get_rect(center=r.center))
 
-        # game-over banner
         if self.game_over():
             res = self.board.result(claim_draw=True)
             if self.board.is_checkmate():
-                big, sub = ("White wins" if res == "1-0" else "Black wins"), "by checkmate"
+                big = "White wins" if res == "1-0" else "Black wins"
+                sub = "by checkmate"
             elif res == "1/2-1/2":
                 big = "Draw"
                 sub = ("stalemate" if self.board.is_stalemate() else
@@ -1203,8 +1246,8 @@ class App:
         pygame.draw.rect(s, BLACK_BAR, r, border_radius=5)
         v = max(-1.0, min(1.0, self.disp_eval))
         h = int(BOARD * (v + 1) / 2)
-        wr = pygame.Rect(r.x, r.bottom - h, r.w, h) if not self.flipped else \
-            pygame.Rect(r.x, r.y, r.w, h)
+        wr = (pygame.Rect(r.x, r.bottom - h, r.w, h) if not self.flipped
+              else pygame.Rect(r.x, r.y, r.w, h))
         if wr.h > 0:
             pygame.draw.rect(s, WHITE_BAR, wr, border_radius=5)
         pygame.draw.line(s, CYAN, (r.x, r.centery), (r.right, r.centery), 2)
@@ -1213,9 +1256,9 @@ class App:
     def draw_panel(self, s):
         snap = self.analyzer.snap
         live = snap and snap.get("cursor") == self.cursor
-        rows = snap["rows"][:self.st_lines.val] if live and snap["rows"] and snap.get("done", 0) > 0 else None
+        rows = (snap["rows"][:self.st_lines.val]
+                if live and snap["rows"] and snap.get("done", 0) > 0 else None)
 
-        # eval card
         pygame.draw.rect(s, SURF, EVAL_R, border_radius=10)
         pygame.draw.rect(s, BORDER, EVAL_R, 1, border_radius=10)
         ev = self.current_eval()
@@ -1230,6 +1273,8 @@ class App:
             s.blit(wt, (EVAL_R.x + 150, EVAL_R.y + 24))
         if self.engine.mcts is None:
             state = "raw policy \u00b7 no search"
+        elif self.analyzer.state == "error":
+            state = "search error"
         elif not self.engine_on and not live:
             state = "engine off \u00b7 E to analyze"
         elif live and not snap.get("finished"):
@@ -1241,14 +1286,17 @@ class App:
         side = self.autoplay_side()
         if side is not None:
             state += "  \u00b7  bot: " + self.seg_auto.options[self.seg_auto.idx][0]
-        st = self.fonts["s"].render(state, True, CYAN if "analyzing" in state else TXT2)
+        st_col = (RED if self.analyzer.state == "error"
+                  else CYAN if "analyzing" in state else TXT2)
+        st = self.fonts["s"].render(state, True, st_col)
         s.blit(st, st.get_rect(midright=(EVAL_R.right - 14, EVAL_R.y + 24)))
-        nt = self.fonts["xs"].render(self.engine.name, True, TXT3)
+        mode = "batched" if self.engine.search == "batched" else "simple"
+        nt = self.fonts["xs"].render(f"{self.engine.name} \u00b7 {mode}", True, TXT3)
         s.blit(nt, (EVAL_R.x + 14, EVAL_R.y + 44))
 
-        # search / policy lines
         y = LINES_Y
-        head = "search  \u00b7  visits \u00b7 Q" if rows else "policy  \u00b7  engine " + ("thinking" if live else "off")
+        head = ("search  \u00b7  visits \u00b7 Q" if rows
+                else "policy  \u00b7  engine " + ("thinking" if live else "off"))
         s.blit(self.fonts["h"].render(head, True, TXT), (PX + 4, y))
         y += 26
         if rows:
@@ -1258,7 +1306,8 @@ class App:
                 line = f"{i + 1}. {r['san']:<7}{r['share']:5.0%}  {q}"
                 s.blit(self.fonts["mono"].render(line, True, col), (PX + 8, y))
                 bar = mix(SURF2, GREEN if i == 0 else BLUE, 0.7)
-                pygame.draw.rect(s, bar, (PX + 250, y + 8, int(r["share"] * (PW - 270)), 6),
+                pygame.draw.rect(s, bar, (PX + 250, y + 8,
+                                          int(r["share"] * (PW - 270)), 6),
                                  border_radius=3)
                 y += 28
             y += 2
@@ -1274,14 +1323,14 @@ class App:
                 s.blit(self.fonts["mono"].render(f"{i + 1}. {san:<7}{p:6.1%}", True, col),
                        (PX + 8, y))
                 pygame.draw.rect(s, mix(SURF2, BLUE, 0.6),
-                                 (PX + 250, y + 8, int(p * (PW - 270)), 6), border_radius=3)
+                                 (PX + 250, y + 8, int(p * (PW - 270)), 6),
+                                 border_radius=3)
                 y += 28
         if rows and self.raw_tops:
             rp = "  ".join(f"{san} {p:.0%}" for _, p, san in self.raw_tops[:3])
             s.blit(self.fonts["xs"].render("raw policy: " + rp, True, BLUE),
                    (PX + 8, CTRL_R.y - 20))
 
-        # controls card
         pygame.draw.rect(s, SURF, CTRL_R, border_radius=10)
         pygame.draw.rect(s, BORDER, CTRL_R, 1, border_radius=10)
         for w in (*self.sliders, self.st_lines, self.sw_arrows, self.sw_coords):
@@ -1341,7 +1390,8 @@ class App:
             pygame.draw.rect(s, BLUE if hov else mix(BORDER, TXT3, 0.4),
                              sb["thumb"], border_radius=3)
         if not self.sans:
-            t = self.fonts["s"].render("play a move \u2014 either side \u2014 to begin", True, TXT3)
+            t = self.fonts["s"].render("play a move \u2014 either side \u2014 to begin",
+                                       True, TXT3)
             s.blit(t, t.get_rect(center=(MOVES_R.centerx, MOVES_R.centery + 8)))
 
     def draw_graph(self, s):
@@ -1376,10 +1426,9 @@ class App:
             pygame.draw.line(s, mix(SURF, BG0, i / 52), (0, i), (W, i))
         pygame.draw.line(s, mix(BORDER, CYAN, 0.35), (0, 52), (W, 52), 1)
         s.blit(self.fonts["title"].render("chessbot", True, TXT), (16, 6))
-        s.blit(self.fonts["xs"].render("analysis board \u00b7 you play both sides \u00b7 ? keys",
-                                       True, TXT3), (16, 30))
-        dot = GREEN if self.engine_on else TXT3
-        pygame.draw.circle(s, dot, (150, 16), 4)
+        s.blit(self.fonts["xs"].render(
+            "analysis board \u00b7 you play both sides \u00b7 ? keys", True, TXT3), (16, 30))
+        pygame.draw.circle(s, GREEN if self.engine_on else TXT3, (150, 16), 4)
         for b in (self.b_new, self.b_flip, self.b_copyfen, self.b_loadfen,
                   self.b_pgn, self.b_sound, self.b_help):
             b.draw(s, self.fonts, self.mouse)
@@ -1419,18 +1468,19 @@ class App:
             card = pygame.Rect(W // 2 - 300, H // 2 - 240, 600, 480)
             pygame.draw.rect(s, SURF, card, border_radius=14)
             pygame.draw.rect(s, CYAN, card, 1, border_radius=14)
-            s.blit(self.fonts["h"].render("keyboard & mouse", True, TXT), (card.x + 24, card.y + 18))
+            s.blit(self.fonts["h"].render("keyboard & mouse", True, TXT),
+                   (card.x + 24, card.y + 18))
             rows = [
                 ("click / drag", "move either side \u00b7 pawn to last rank picks a piece"),
                 ("Space / B", "bot plays best move for the side to move"),
                 ("E", "toggle continuous engine analysis"),
                 ("1 / 2 / 3 / 4", "autoplay off / white / black / both"),
                 ("\u2190 \u2192 Home End", "navigate move history"),
-                ("click move list / graph", "jump to that position"),
+                ("click moves / graph", "jump to that position"),
                 ("F  \u00b7  A", "flip board  \u00b7  toggle arrows"),
                 ("N  \u00b7  U", "new game  \u00b7  undo last move"),
                 ("C  \u00b7  V  \u00b7  P", "copy FEN  \u00b7  load FEN  \u00b7  copy PGN"),
-                ("M", "mute / unmute sound"),
+                ("M  \u00b7  F11", "mute sound  \u00b7  toggle fullscreen"),
                 ("right-click", "cancel selection"),
                 ("Esc", "close overlay \u00b7 quit"),
             ]
@@ -1439,8 +1489,9 @@ class App:
                 s.blit(self.fonts["mono_s"].render(k, True, CYAN), (card.x + 24, y))
                 s.blit(self.fonts["s"].render(v, True, TXT2), (card.x + 220, y))
                 y += 30
-            s.blit(self.fonts["xs"].render("playing from a past position replaces the future line",
-                                           True, TXT3), (card.x + 24, card.bottom - 30))
+            s.blit(self.fonts["xs"].render(
+                "playing from a past position replaces the future line", True, TXT3),
+                (card.x + 24, card.bottom - 30))
         elif self.overlay == "fen":
             card = pygame.Rect(W // 2 - 340, H // 2 - 70, 680, 140)
             pygame.draw.rect(s, SURF, card, border_radius=14)
@@ -1506,8 +1557,12 @@ def main():
     ap.add_argument("--cpuct", type=float, default=1.5)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--lines", "--topk", type=int, default=3)
+    ap.add_argument("--search", choices=["simple", "batched"], default="simple",
+                    help="batched requires the fixed search.py")
     args = ap.parse_args()
     args.lines = max(1, min(5, args.lines))
+    if args.search == "batched":
+        print("WARNING: --search batched needs the fixed search.py.", file=sys.stderr)
     App(args).run()
 
 

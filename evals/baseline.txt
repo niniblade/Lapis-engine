@@ -1,0 +1,6 @@
+== vs UCI_Elo 2000 ==
+book: 150 unique openings x 2 colours (need >= 5 for no repeats)
+game 1: 1-0  bot=white  (W1/D0/L0)
+game 2: 1-0  bot=black  (W1/D0/L1)
+game 3: 0-1  bot=white  (W1/D0/L2)
+game 4: 1-0  bot=black  (W1/D0/L3)
