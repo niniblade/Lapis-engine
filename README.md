@@ -1,37 +1,40 @@
+<<<<<<< HEAD
 # Lapis engine
+=======
+# Lapis engine: a chess engine with a CNN and Monte-Carlo Tree Search
+>>>>>>> f70fb73 (readme modif)
 
-A chess engine built from scratch with deep learning and tree search. A residual convolutional
-network, trained on millions of Lichess positions, predicts **which move to play** (policy) and
-**who is winning** (value). An AlphaZero-style Monte-Carlo Tree Search uses both outputs to look
-ahead. Includes a UCI engine, an evaluation framework with proper statistics, and an interactive
-analysis board.
+A chess engine built from scratch in PyTorch. A residual convolutional network, trained on
+millions of Lichess positions, predicts **which move to play** (policy) and **who is winning**
+(value). An AlphaZero-style PUCT Monte-Carlo Tree Search uses both outputs to look ahead.
+Includes a UCI engine, an evaluation framework with proper statistics, a pipeline for learning
+from Stockfish, and an interactive analysis board.
 
- ![analysis board](docs/gui.png)
+![analysis board](docs/gui.png)
 
 ## Results
 
-Measured with the included evaluation harness (`chessbot.eval`): 100 games, a fixed de-duplicated
-opening book, both colours on every opening, bot searching 200 simulations per move, Stockfish at
-50 ms per move.
+All numbers come from the included evaluation harness (`chessbot.eval`): a fixed, de-duplicated
+opening book, both colours on every opening, 95% confidence intervals. "Elo" below is relative to
+Stockfish's own `UCI_Elo` setting (see the note under the table).
 
-| Opponent (Stockfish `UCI_Elo`) | Games | W / D / L | Score |
-|---|---|---|---|
-| 1500 | 100 | 81 / 8 / 11 | **85.0%** |
+| Bot | Opponent | Games | W / D / L | Score |
+|---|---|---|---|---|
+| Simple MCTS, 200 sims | Stockfish Elo 1500, 50 ms/move | 100 | 81 / 8 / 11 | **85.0%** |
+| Batched MCTS, 400 sims (~75 ms/move) | Stockfish Elo 1900, 50 ms/move | 200 | 90 / 52 / 58 | **58.0%** (+56 ± 42 Elo vs the 1900 setting) |
+| Batched MCTS, 0.3 s/move | Stockfish Elo 1900, 0.3 s/move (equal time) | 100 | 71 / 12 / 17 | **77.0%** |
 
-Early, informal matches (20 games each, no opening book, before the harness existed) showed what
-search adds:
+**Batched vs simple search** (same weights, 0.5 s per move each): 65 W / 9 D / 2 L in 76 games; the
+sequential test (SPRT, H0: +0 Elo, H1: +15 Elo) stopped early and accepted H1. The batched search
+ran about 8,000 simulations per second, so it searches far deeper in the same time.
 
-| Setup | Opponent | Score |
-|---|---|---|
-| Raw policy (no search) | Elo 1500 | 42.5% |
-| MCTS, 200 sims | Elo 1500 | 92.5% |
-| MCTS, 400 sims | Elo 1900 | 62.5% |
+Score grows with search: moving from 400 to roughly 2,000 simulations per move lifted the score
+against Stockfish 1900 from 58% to 77%.
 
-> **How to read these numbers.** Stockfish's `UCI_Elo` is calibrated for long time controls, and at
-> 50 ms per move it plays weaker than its label, so these are *relative* results, not an absolute
-> rating. A score this lopsided (85%) also gives a wide error bar; the harness reports 95%
-> confidence intervals so you can see how much a result really tells you. Treat the 20-game
-> numbers as a rough sketch only.
+> **How to read these numbers.** Stockfish's `UCI_Elo` is calibrated for long time controls, so at
+> these short move times the figures are *relative* results, not an absolute rating, and they are
+> only comparable within the same setup. Early-stopped tests (the SPRT) overstate the size of a gap
+> but reliably show its direction.
 
 ## How it works
 
@@ -52,7 +55,8 @@ from the **side to move's point of view** (flipped when Black is to move, "own p
 moves are flipped the same way. The network therefore learns one side of chess instead of two,
 which effectively doubles the training data. Moves are encoded as `from * 64 + to` plus 66
 under-promotions: 4,162 classes in total. `sanity_check.py` verifies the move round-trip, index
-uniqueness and mirror symmetry on ~25,000 positions.
+uniqueness and mirror symmetry on ~25,000 positions. Changing the encoding invalidates existing
+data and checkpoints, so re-run `sanity_check.py` after any change.
 
 **Network** (`model.py`). A residual CNN (128 channels, 8 blocks, ~11M parameters) with two heads:
 a policy head producing logits over the 4,162 moves, and a value head producing a score in
@@ -60,16 +64,19 @@ a policy head producing logits over the 4,162 moves, and a value head producing 
 
 **Training** (`train.py`). Loss is cross-entropy on the move played plus MSE on the value.
 AdamW, one-cycle learning-rate schedule with warm-up, bf16 mixed precision, gradient clipping.
-Inputs are memory-mapped from disk (`18 x 8 x 8` bytes per position, about 1.1 KB), so a few
-million positions train without loading them into RAM. The last 5% of each dataset is held out for
-validation. Value targets are the game result, optionally blended 50/50 with Lichess's `[%eval]`
-annotations when a game has them (`--use-eval`).
+Inputs are memory-mapped from disk, so a few million positions train without loading them into
+RAM. The last 5% of each dataset is held out for validation.
 
 **Search** (`search.py`). PUCT Monte-Carlo Tree Search: the policy head provides move priors
 (softmax over legal moves only), the value head evaluates leaves, and values are backed up with a
 sign flip at every ply. Checkmate, stalemate, insufficient material, the 50-move rule and
 repetitions are scored exactly rather than by the network. The move played is the most-visited
-root move.
+root move. Two modes share one class:
+- `simple`: one position per network call (the reference implementation).
+- `batched`: collects up to 16 leaves per call, using *virtual loss* so the leaves differ, plus an
+  LRU *transposition cache* so a position reached twice is only evaluated once. With a batch size
+  of 1 it reproduces the simple search exactly (tested), and on a GPU it reaches roughly 7,000-8,000
+  simulations per second.
 
 **Learning from Stockfish** (`sf_label.py`). Human games only contain positions humans reach. This
 script lets the bot play (sampling its own moves, with a few random opening plies), and has
@@ -79,16 +86,7 @@ loop). The output has the same format as the human dataset, so `train.py --data`
 
 **UCI engine** (`uci_server.py`). Exposes the bot over the standard UCI protocol: `go movetime`
 (milliseconds), `go nodes` (one simulation = one node), clock-based budgets, and `info nodes/nps/
-score` lines. This is what the evaluation harness drives.
-
-**Evaluation framework** (`eval.py`, `match_stats.py`, `make_book.py`). Plays matches against
-Stockfish at one or more Elo levels, or head-to-head between two checkpoints:
-- opening book of unique positions built from real games; each opening is played twice with
-  colours swapped
-- W/D/L, score, and Elo difference with a **95% confidence interval**
-- a sequential probability ratio test (SPRT) that stops a head-to-head match as soon as one
-  checkpoint is statistically better; the harness prints the decision and the evidence
-- three limit modes: fixed simulations for the bot (default), equal time, or equal nodes
+score` lines. This is what the evaluation harness drives, and it can be used from any UCI GUI.
 
 **Analysis board** (`gui2.py`). A pygame board where you play both sides and use the engine as a
 tool: live search evaluation, an evaluation bar and graph, top-move arrows, a move list with
@@ -122,49 +120,83 @@ About 6 million positions take roughly 7 GB on disk.
 
 ### 2. Train
 ```bash
-uv run python -m chessbot.train --epochs 15 --compile
+uv run python -m chessbot.train --data data/processed --epochs 15 --batch 512 --compile
 tensorboard --logdir runs        # optional: watch the curves
 ```
 Writes `checkpoints/latest.pt` and `checkpoints/best.pt` (best validation loss).
 
 ### 3. Play
 ```bash
-uv run python -m chessbot.gui2 --sims 400          # analysis board
-uv run python -m chessbot.gui  --sims 400          # simple viewer
-uv run python -m chessbot.play --vs human --sims 200   # terminal
+uv run python -m chessbot.gui2 --ckpt checkpoints/best.pt --sims 400     # analysis board
+uv run python -m chessbot.gui  --ckpt checkpoints/best.pt --sims 400     # simple viewer
+uv run python -m chessbot.play --ckpt checkpoints/best.pt --sims 800 --search batched --vs human
+uv run python -m chessbot.play --ckpt checkpoints/best.pt --sims 800 --search batched --vs stockfish --engine "$SF"
 ```
-`--sims 0` plays the raw policy with no search (fast, much weaker).
+`--sims 0` plays the raw policy with no search (fast, much weaker). `--search batched` is much
+faster than the default `simple`. (The analysis board currently uses the simple search.)
 
-### 4. Measure strength
-```bash
-export SF=/path/to/stockfish            # fish shell: set -x SF /path/to/stockfish
-
-uv run python -m chessbot.make_book --pgn data/raw/<month>.pgn.zst \
-    --out assets/book.pgn --depth 10 --games 150
-
-# ladder against Stockfish, 100 games per level
-uv run python -m chessbot.eval --ckpt checkpoints/best.pt --sims 200 \
-    --elo 1500 --elo 1800 --games 100 --book assets/book.pgn --opponent "$SF"
-
-# two checkpoints head to head, stop when the SPRT decides
-uv run python -m chessbot.eval --ckpt checkpoints/new.pt --opp-ckpt checkpoints/best.pt \
-    --sims 200 --sims2 200 --games 400 --book assets/book.pgn --sprt 0 10
-```
-
-### 5. Improve with Stockfish-labelled data
+### 4. Improve with Stockfish-labelled data
 ```bash
 uv run python -m chessbot.sf_label --engine "$SF" --ckpt checkpoints/best.pt \
     --out data/sf1 --games 1000
 uv run python -m chessbot.train --data data/processed data/sf1 \
     --init checkpoints/best.pt --epochs 3 --lr 5e-4 --ckpt checkpoints/dagger1.pt
 ```
-Compare the result with the previous checkpoint using the head-to-head command above rather than
-validation loss, because the validation mix changes when you add data.
+Compare the result with the previous checkpoint using the head-to-head evaluation below rather
+than validation loss, because the validation mix changes when you add data.
 
 ### Use it as a UCI engine
 ```bash
-uv run python -m chessbot.uci_server --ckpt checkpoints/best.pt --sims 200
+uv run python -m chessbot.uci_server --ckpt checkpoints/best.pt --search batched --sims 800
 ```
+
+## Evaluation harness
+
+`chessbot.eval` plays matches against Stockfish at one or more Elo levels, or head-to-head between
+two checkpoints:
+- an opening book of unique positions built from real games (`make_book`); each opening is played
+  twice with colours swapped
+- W/D/L, score, and Elo difference with a **95% confidence interval**
+- a sequential probability ratio test (SPRT, normal approximation of the trinomial W/D/L model,
+  `alpha = beta = 0.05`) that stops a head-to-head match as soon as one checkpoint is
+  statistically better, and prints the decision and the evidence
+- limit modes: fixed simulations for the bot with timed Stockfish (`--mode sims`, default), equal
+  time (`--mode time`), or equal nodes (`--mode nodes`)
+
+```bash
+export SF=/path/to/stockfish            # fish shell: set -x SF /path/to/stockfish
+
+# build an opening book (one game per unique opening)
+uv run python -m chessbot.make_book --pgn data/raw/<month>.pgn.zst \
+    --out assets/book.pgn --depth 10 --games 150 --min-elo 1800
+
+# ladder against Stockfish, 100 games per level
+uv run python -m chessbot.eval --ckpt checkpoints/best.pt --sims 400 --search batched \
+    --elo 1500 --elo 1800 --elo 1900 --games 100 --book assets/book.pgn --opponent "$SF"
+
+# two checkpoints head to head, stop when the SPRT decides
+uv run python -m chessbot.eval --ckpt checkpoints/new.pt --opp-ckpt checkpoints/best.pt \
+    --mode time --movetime 0.5 --search batched --games 400 --book assets/book.pgn --sprt 0 10
+
+# compare the two search modes with identical weights, equal time per move
+uv run python -m chessbot.eval --ckpt checkpoints/best.pt --opp-ckpt checkpoints/best.pt \
+    --search batched --search2 simple --mode time --movetime 0.5 --games 200 \
+    --book assets/book.pgn --sprt 0 15
+
+# test the harness itself, no GPU or Stockfish needed
+uv run python -m chessbot.eval --bot-cmd "python -m chessbot.random_engine" \
+    --opponent "python -m chessbot.random_engine" --games 6 --mode time
+```
+
+## Data format
+
+The memory-mapped files read by `dataset.py`:
+
+| File | Dtype | Shape | Description |
+|------|-------|-------|-------------|
+| `x.u8` | `uint8` | `(N, 18, 8, 8)` | Board encoding: 12 piece planes, 4 castling rights, en-passant, halfmove clock (divided by 100 when loaded) |
+| `y.i32` | `int32` | `(N,)` | Move class index (0..4161) |
+| `v.f4` | `float32` | `(N,)` | Value target in [-1, 1], from the side to move's view: the game result (optionally blended 50/50 with Lichess `[%eval]` annotations via `--use-eval`), or `tanh(centipawns / 400)` for Stockfish-labelled data |
 
 ## Project layout
 
@@ -189,6 +221,8 @@ chessbot/
 ├── assets/               piece images, opening book
 ├── sanity_check.py       encoding tests (run after ANY encoding change)
 ├── test_eval.py          regression tests for the evaluation harness
+├── test_search.py        regression tests for the search
+├── bench_search.py       simple vs batched speed benchmark
 ├── explore_data.py       data exploration helper
 └── pyproject.toml
 ```
@@ -198,6 +232,8 @@ chessbot/
 ```bash
 uv run python sanity_check.py    # encoding round-trip + mirror symmetry
 uv run python test_eval.py       # SPRT / confidence interval / UCI limits / book pairing
+uv run python test_search.py     # simple vs batched search, virtual loss, cache, thread safety
+uv run python bench_search.py --ckpt checkpoints/best.pt   # sims/s on your GPU (needs a checkpoint)
 ```
 `test_eval.py` needs no GPU, checkpoint or Stockfish. It exists because an earlier version of the
 harness had statistical bugs (for example, an SPRT that treated a single draw as proof of
@@ -205,23 +241,21 @@ improvement); the tests keep them from coming back.
 
 ## Limitations
 
-- The search is single-threaded Python and evaluates one position per network call, so it is
-  slow compared to engines like Stockfish or Leela. Its strength depends strongly on how many
-  simulations you give it.
+- The search is written in Python. Batched evaluation makes it fast enough for thousands of
+  simulations per second on a GPU, but it is still far slower than Stockfish or Leela.
 - No endgame tablebases, no opening book in play, no tree reuse between moves, and only a simple
   clock heuristic in the UCI server.
-- Only Stockfish `UCI_Elo` matches have been run, so absolute strength is not established
-  (see the note under Results).
-- The Stockfish-labelling pipeline is implemented, but the effect of training on its output has
-  not been evaluated yet.
+- Strength is measured only against Stockfish's `UCI_Elo` handicap at short move times, so absolute
+  strength (a real Elo) is not established.
+- The network has been trained on human games only so far. The Stockfish-labelling pipeline is
+  implemented but its effect has not been evaluated yet.
 
 ## Roadmap
 
-- Several rounds of Stockfish-labelled fine-tuning, measured with head-to-head SPRT tests
-- Batched leaf evaluation with a transposition cache to raise simulations per second
-- Soft policy targets from Stockfish multi-PV, a larger network, move-history input planes
-- Syzygy tablebase probing for endgames
-- Running the engine as a Lichess bot
+- Several rounds of Stockfish-labelled fine-tuning, each judged with a head-to-head SPRT
+- Syzygy tablebase probing, tree reuse, and move-time management
+- fp16 inference, a larger network, move-history input planes
+- Running the engine as a Lichess bot for a public rating
 
 ## Acknowledgements
 
