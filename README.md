@@ -1,5 +1,7 @@
-![icon](docs/icon.png)
+
 # Lapis engine: a chess engine with a CNN and Monte-Carlo Tree Search
+
+![icon](docs/Icon.png)
 
 A chess engine built from scratch in PyTorch. A residual convolutional network, trained on
 millions of Lichess positions, predicts **which move to play** (policy) and **who is winning**
