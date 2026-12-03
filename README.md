@@ -1,4 +1,4 @@
-
+![icon](docs/icon.png)
 # Lapis engine: a chess engine with a CNN and Monte-Carlo Tree Search
 
 A chess engine built from scratch in PyTorch. A residual convolutional network, trained on
