@@ -12,13 +12,26 @@ With batch_size=1 the batched mode is mathematically identical to the simple mod
 counts), which is what the tests check; larger batches trade a little search quality per
 simulation for many more simulations per second on a GPU.
 
+Tree reuse (`reuse=True`, on by default in the UCI server, in play.py and in the analysis board)
+keeps the tree between moves instead of throwing it away: after a move is played the subtree
+rooted at it becomes the new root, so the simulations already spent on that line are not repeated.
+Reuse is accepted only along the exact same move history (same root position and same moves),
+because repetition and 50-move scoring depend on the history, not just on the position: a different
+line or a new game starts a fresh tree, while a played-but-never-searched reply is simply an empty
+subtree.
+
 Conventions
   * Node.w / Node.q() are from the point of view of the side to move AT that node, so a parent
     scores a child as -child.q().
   * A terminal position is scored exactly (checkmate -1, draws 0), not by the network.
   * `search(..., stop=fn)`: fn() is polled between simulations (simple) / between batches
     (batched); it is ignored until `min_sims` simulations are done.
+  * With reuse the requested `sims` are *new* simulations on top of the retained visits.
+  * dtype selects the inference precision (None/"auto": fp16 on CUDA, fp32 elsewhere). The model
+    call runs under torch.autocast, so BatchNorm/reductions stay float32; the policy softmax and
+    the values are converted to float32 before they enter the tree.
 """
+import contextlib
 import math
 import threading
 from collections import OrderedDict
@@ -28,6 +41,7 @@ import numpy as np
 import torch
 
 from .encoding import encode_board, move_to_index
+from .model import autocast, resolve_precision
 
 
 class Node:
@@ -65,25 +79,38 @@ def _pv(board, move, node, length):
 
 def summarize(board, root, done, k=5, pv_len=6):
     """Snapshot of a (possibly still running) search, for display."""
-    total = max(1, sum(c.n for c in root.children.values()))
-    top = sorted(root.children.items(), key=lambda mc: (mc[1].n, mc[1].prior), reverse=True)[:k]
+    children = root.children or {}                  # an unexpanded root has no children yet
+    visits = sum(c.n for c in children.values())
+    total = max(1, visits)
+    top = sorted(children.items(), key=lambda mc: (mc[1].n, mc[1].prior), reverse=True)[:k]
     rows = [dict(move=m, san=board.san(m), prior=c.prior, visits=c.n, share=c.n / total,
                  q=(-c.q() if c.n else None), pv=_pv(board, m, c, pv_len) if c.n else [])
             for m, c in top]
     v = root.q()
-    return dict(rows=rows, done=done, value=v, white_value=v if board.turn == chess.WHITE else -v)
+    return dict(rows=rows, done=done, visits=visits, value=v,
+                white_value=v if board.turn == chess.WHITE else -v)
 
 
 class MCTS:
     def __init__(self, model, device, sims=200, c_puct=1.5, batch_size=16, cache_size=50_000,
-                 batched=False):
-        """batched: the default mode for search()/choose() when they are not told otherwise."""
+                 batched=False, reuse=False, dtype=None):
+        """batched: the default mode for search()/choose() when they are not told otherwise.
+        reuse:   keep the tree between moves and continue from the played line (see _reuse_root).
+        dtype:   inference precision: None/"auto" (fp16 on CUDA, fp32 elsewhere), "fp16",
+                 "bf16" or "fp32" (see model.resolve_precision).
+        """
         self.model, self.device = model, device
         self.sims, self.c_puct = sims, c_puct
         self.batch_size, self.cache_size, self.batched = batch_size, cache_size, batched
         self.cache = OrderedDict()                 # key -> (value, moves, priors)
         self._lock = threading.Lock()              # the GUI may run two searches on one instance
-        self.stats = dict(nn_calls=0, nn_positions=0, cache_hits=0)
+        self._reuse_lock = threading.Lock()        # one reuse-enabled search at a time
+        self.stats = dict(nn_calls=0, nn_positions=0, cache_hits=0, reuse_hits=0, reused_visits=0)
+        self.reuse = reuse
+        self.dtype = dtype
+        self.precision = resolve_precision(device, dtype)[2]
+        self._tree_root = None                     # last returned root, kept for the next search
+        self._tree_anchor = None                   # (root-position FEN, tuple of uci moves)
 
     # ------------------------------------------------------------------ helpers
     @staticmethod
@@ -121,7 +148,8 @@ class MCTS:
     @torch.inference_mode()
     def _evaluate(self, board):
         x = torch.from_numpy(self._input(board)[1]).unsqueeze(0).to(self.device)
-        logits, value = self.model(x)
+        with autocast(self.device, self.dtype):
+            logits, value = self.model(x)
         logits = logits[0].float().cpu().numpy()
         moves = list(board.legal_moves)
         l = logits[[move_to_index(m, board.turn) for m in moves]]
@@ -178,9 +206,10 @@ class MCTS:
                 self.cache.popitem(last=False)
 
     def _forward(self, batch):
-        """(B,18,8,8) float32 numpy -> (logits (B,NUM_MOVES) numpy, values (B,) numpy)."""
+        """(B,18,8,8) float32 numpy -> (logits (B,NUM_MOVES) numpy, values (B,) numpy).
+        With dtype=fp16/bf16 the model call runs under autocast; results stay float32."""
         x = torch.from_numpy(batch).to(self.device)
-        with torch.inference_mode():
+        with torch.inference_mode(), autocast(self.device, self.dtype):
             logits, value = self.model(x)
         self.stats["nn_calls"] += 1
         self.stats["nn_positions"] += len(batch)
@@ -220,6 +249,48 @@ class MCTS:
             self._expand_with(root, moves, p if cmoves == moves else
                               [p[cmoves.index(m)] for m in moves])
             self._backup([root], v)
+
+    # -------------------------------------------------------------- tree reuse
+    def clear_tree(self):
+        """Drop the retained tree (new game, new weights, memory pressure)."""
+        with self._lock:
+            self._tree_root, self._tree_anchor = None, None
+
+    def _retain(self, board, root):
+        """Remember `root` (and the history it belongs to) for the next search."""
+        anchor = (board.root().fen(), tuple(m.uci() for m in board.move_stack))
+        with self._lock:
+            self._tree_root, self._tree_anchor = root, anchor
+
+    def _reuse_root(self, board):
+        """The retained node that is exactly this position, or None.
+
+        The tree is keyed by paths, not positions: a node's visits and values were produced with
+        a particular move history, and repetition / 50-move / halfmove-clock scoring depends on
+        that history.  Reuse therefore demands the same starting position AND the same moves.
+        Then every reused node was, and still is, reached by exactly the same history, so its
+        statistics remain exactly what a fresh search would have produced.  Anything else (a
+        transposition, a new game, an unvisited reply) is a miss and gets a fresh tree.
+        """
+        with self._lock:
+            node, anchor = self._tree_root, self._tree_anchor
+        if node is None or anchor is None:
+            return None
+        base_fen, prefix = anchor
+        if board.root().fen() != base_fen:          # different starting position
+            return None
+        stack = board.move_stack
+        if len(stack) < len(prefix):                # game reset / shorter history
+            return None
+        if tuple(m.uci() for m in stack[:len(prefix)]) != prefix:
+            return None
+        for move in stack[len(prefix):]:            # every move since then must be in the tree
+            if not node.children:
+                return None
+            node = node.children.get(move)
+            if node is None:
+                return None
+        return node
 
     def _collect(self, root, board, want):
         """Select up to `want` leaves. Terminal positions and cache hits are finished on the
@@ -275,31 +346,51 @@ class MCTS:
 
     # ------------------------------------------------------------------- public
     def search(self, board, sims=None, stop=None, progress=None, every=10, batched=None,
-               min_sims=0):
+               min_sims=0, reuse=None):
         """Returns the root Node (root.children[move] -> Node with .n visits).
 
-        sims      simulations to run (default self.sims)
+        sims      simulations to run (default self.sims); with reuse these are *new* sims on
+                  top of the visits carried over from the previous move
         stop      callable -> True aborts the search (honoured once `min_sims` are done)
         progress  callable(root, sims_done), about every `every` simulations
         batched   True/False to override the mode chosen in the constructor
+        reuse     continue from the previous search's tree if this board descends from it
+                  exactly (default self.reuse)
         """
         sims = sims or self.sims
         batched = self.batched if batched is None else batched
+        reuse = self.reuse if reuse is None else reuse
         board = board.copy()                        # keeps the move stack: repetitions need it
-        root = Node(1.0)
-        if batched:
-            self._init_root(root, board)
-        else:
-            if not any(True for _ in board.legal_moves):
-                raise ValueError("position has no legal moves")
-            root.w, root.n = self._expand(root, board), 1
-        if progress:
-            progress(root, 0)
-        run = self._search_batched if batched else self._search_simple
-        done = run(root, board, sims, stop, progress, every, min_sims)
-        if progress:
-            progress(root, done)
-        return root
+        if not any(True for _ in board.legal_moves):
+            raise ValueError("position has no legal moves")
+        # A retained tree is mutable state, so reuse-enabled searches on one instance are
+        # serialised; reuse-disabled searches stay concurrent (separate trees).
+        with (self._reuse_lock if reuse else contextlib.nullcontext()):
+            root = self._reuse_root(board) if reuse else None
+            if root is None:
+                root = Node(1.0)
+            else:
+                root.prior = 1.0                    # a root never has a PUCT prior
+                self.stats["reuse_hits"] += 1
+                if root.children:
+                    self.stats["reused_visits"] += sum(c.n for c in root.children.values())
+            if root.children is None:
+                # A fresh root, or a re-rooted move that was played before it was ever searched:
+                # expand it exactly as a fresh search would (policy priors + one value backup),
+                # so progress/summarize/pick have a real root from the first report on.
+                if batched:
+                    self._init_root(root, board)
+                else:
+                    root.w, root.n = self._expand(root, board), 1
+            if progress:
+                progress(root, 0)
+            run = self._search_batched if batched else self._search_simple
+            done = run(root, board, sims, stop, progress, every, min_sims)
+            if progress:
+                progress(root, done)
+            if reuse:
+                self._retain(board, root)
+            return root
 
     def choose(self, board, temperature=0.0, batched=None, **kw):
         return pick(self.search(board, batched=batched, **kw), temperature)

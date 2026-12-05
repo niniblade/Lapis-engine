@@ -74,14 +74,32 @@ def book_for_game(book: list[str], g: int) -> str:
 
 
 # ----------------------------------------------------------------- commands ----
-def bot_uci_cmd(ckpt, sims, cpuct, device=None, search="simple", batch_size=16) -> list[str]:
-    """The bot as a UCI engine. Limits come from the `go` command, `--sims` is the fallback."""
+def bot_uci_cmd(ckpt, sims, cpuct, device=None, search="simple", batch_size=16, reuse=True,
+                fp16=None) -> list[str]:
+    """The bot as a UCI engine. Limits come from the `go` command, `--sims` is the fallback.
+    fp16: True/False forces half/full precision; None leaves the server default (on for CUDA)."""
     cmd = [sys.executable, "-m", "chessbot.uci_server", "--ckpt", ckpt,
            "--sims", str(sims), "--cpuct", str(cpuct), "--search", search,
-           "--batch-size", str(batch_size)]
+           "--batch-size", str(batch_size), "--reuse" if reuse else "--no-reuse"]
+    if fp16 is not None:
+        cmd.append("--fp16" if fp16 else "--no-fp16")
     if device:
         cmd += ["--device", device]
     return cmd
+
+
+def reuse_flags(args):
+    """(bot, opponent) tree-reuse settings.  --reuse2 defaults to --reuse."""
+    bot = getattr(args, "reuse", True)
+    opp = getattr(args, "reuse2", None)
+    return bot, bot if opp is None else opp
+
+
+def fp16_flags(args):
+    """(bot, opponent) precision settings.  --fp16-2 defaults to --fp16."""
+    bot = getattr(args, "fp16", None)
+    opp = getattr(args, "fp16_2", None)
+    return bot, bot if opp is None else opp
 
 
 def _split_cmd(cmd: str) -> list[str]:
@@ -104,12 +122,16 @@ def build_cutechess_cmd(args, elo=None) -> list[str]:
     import os
     cmd = ["cutechess-cli", "-concurrency", str(args.concurrency), "-repeat", "-recover",
            "-games", "2", "-rounds", str(math.ceil(args.games / 2)), "-srand", str(args.seed)]
+    reuse_bot, reuse_opp = reuse_flags(args)
+    fp16_bot, fp16_opp = fp16_flags(args)
     bot = _split_cmd(args.bot_cmd) if args.bot_cmd else bot_uci_cmd(
-        args.bot_ckpt, args.sims, args.cpuct, args.device, args.search, args.batch_size)
+        args.bot_ckpt, args.sims, args.cpuct, args.device, args.search, args.batch_size,
+        reuse_bot, fp16_bot)
     cmd += _cute_engine("bot", bot, [f"dir={os.getcwd()}"])
     if args.opp_ckpt:
         cmd += _cute_engine("opp", bot_uci_cmd(args.opp_ckpt, args.sims2, args.cpuct, args.device,
-                                               args.search2 or args.search, args.batch_size),
+                                               args.search2 or args.search, args.batch_size,
+                                               reuse_opp, fp16_opp),
                             [f"dir={os.getcwd()}"])
     else:
         opts = ["option.Threads=1", "option.Hash=16"]
@@ -171,12 +193,15 @@ def _limit(args, who):
 
 
 def run_python(args, elo=None):
+    reuse_bot, reuse_opp = reuse_flags(args)
+    fp16_bot, fp16_opp = fp16_flags(args)
     bot = _popen(_split_cmd(args.bot_cmd) if args.bot_cmd else bot_uci_cmd(
-        args.bot_ckpt, args.sims, args.cpuct, args.device, args.search, args.batch_size),
+        args.bot_ckpt, args.sims, args.cpuct, args.device, args.search, args.batch_size,
+        reuse_bot, fp16_bot),
         args.startup_timeout)
     if args.opp_ckpt:
         opp = _popen(bot_uci_cmd(args.opp_ckpt, args.sims2, args.cpuct, args.device,
-                                 args.search2 or args.search, args.batch_size),
+                                 args.search2 or args.search, args.batch_size, reuse_opp, fp16_opp),
                      args.startup_timeout)
         opp_who = "opp_bot"
     else:
@@ -247,6 +272,16 @@ def main():
                     help="search mode of --opp-ckpt (default: same as --search); lets you play the "
                          "same checkpoint against itself with simple vs batched search")
     ap.add_argument("--batch-size", type=int, default=16, help="leaves per network call (batched)")
+    ap.add_argument("--reuse", action=argparse.BooleanOptionalAction, default=True,
+                    help="keep the search tree between moves (pass --no-reuse to search from "
+                         "scratch, e.g. to A/B the feature against --reuse2)")
+    ap.add_argument("--reuse2", action=argparse.BooleanOptionalAction, default=None,
+                    help="tree reuse for --opp-ckpt (default: same as --reuse)")
+    ap.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=None,
+                    help="half-precision inference (default: on for CUDA, off elsewhere); "
+                         "combine --no-fp16 with --fp16-2 to A/B precision at equal time")
+    ap.add_argument("--fp16-2", dest="fp16_2", action=argparse.BooleanOptionalAction, default=None,
+                    help="precision for --opp-ckpt (default: same as --fp16)")
     ap.add_argument("--opponent", default="/home/nini/Downloads/stockfish/stockfish-linux-x86-64-universal",
                     help="opponent UCI command (Stockfish)")
     ap.add_argument("--elo", type=int, action="append", default=None, help="UCI_Elo level; repeatable")

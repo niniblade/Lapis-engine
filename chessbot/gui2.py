@@ -4,7 +4,7 @@ Usage
   uv run python -m chessbot.gui2 --ckpt checkpoints/best.pt --sims 400
   uv run python -m chessbot.gui2 --sims 0            # raw policy only
   uv run python -m chessbot.gui2 --engine random     # no torch needed
-  uv run python -m chessbot.gui2 --sims 800 --search batched   # needs fixed search.py
+  uv run python -m chessbot.gui2 --sims 800 --search batched   # batched leaf evaluation
 
 Manual by default: you play BOTH sides. The engine is a tool you reach for:
   Space / Best button  -> bot plays the best move for the side to move (one shot)
@@ -13,12 +13,18 @@ Manual by default: you play BOTH sides. The engine is a tool you reach for:
 Left/Right/Home/End navigate history; playing from the past truncates the future.
 F flip · A arrows · M mute · N new · U undo · C copy FEN · V load FEN · P copy PGN
 F11 fullscreen · ? help
+
+The analysis keeps its tree when the game advances (the subtree under the played line becomes the
+next root), so playing a move continues the search instead of starting over. --no-reuse disables
+that; new game / load FEN always start a fresh tree.
+
+--fp16 uses half-precision inference (default: on for CUDA, off elsewhere); --no-fp16 forces
+float32. The panel shows the active precision next to the search mode.
 """
 import argparse
 import datetime
 import io
 import math
-import sys
 import threading
 import time
 from pathlib import Path
@@ -148,6 +154,7 @@ class RandomEngine:
     name = "random · no model"
     mcts = None
     search = "simple"
+    precision = "fp32"
 
     def policy(self, board):
         m = legal_mask(board).astype(np.float64)
@@ -158,9 +165,9 @@ class RandomEngine:
 
 
 class ModelEngine:
-    def __init__(self, ckpt, sims, cpuct, search="simple"):
+    def __init__(self, ckpt, sims, cpuct, search="simple", reuse=True, dtype=None):
         import torch
-        from .model import build_model
+        from .model import build_model, resolve_precision
         from .search import MCTS
         self.torch = torch
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -168,13 +175,18 @@ class ModelEngine:
         self.model.load_state_dict(torch.load(ckpt, map_location=self.device)["model"])
         self.sims, self.cpuct = sims, cpuct
         self.search = search
-        self.mcts = MCTS(self.model, self.device, sims, cpuct) if sims > 0 else None
+        self.reuse = reuse
+        self.dtype = dtype
+        self.precision = resolve_precision(self.device, dtype)[2]
+        self.mcts = (MCTS(self.model, self.device, sims, cpuct, reuse=reuse, dtype=dtype)
+                     if sims > 0 else None)
         self.name = f"{Path(ckpt).name} @ {self.device}"
 
     def policy(self, board):
         torch = self.torch
+        from .model import autocast
         x = torch.from_numpy(encode_input(board))
-        with torch.inference_mode():
+        with torch.inference_mode(), autocast(self.device, self.dtype):
             logits = self.model(x.unsqueeze(0).to(self.device))[0][0].float().cpu().numpy()
         logits = np.where(legal_mask(board), logits, -np.inf).astype(np.float64)
         p = np.exp(logits - logits.max())
@@ -183,7 +195,8 @@ class ModelEngine:
     def rebuild(self, sims, cpuct):
         from .search import MCTS
         self.sims, self.cpuct = sims, cpuct
-        self.mcts = MCTS(self.model, self.device, sims, cpuct) if sims > 0 else None
+        self.mcts = (MCTS(self.model, self.device, sims, cpuct, reuse=self.reuse, dtype=self.dtype)
+                     if sims > 0 else None)
 
 
 class Analyzer:
@@ -435,7 +448,8 @@ class App:
         if args.engine == "random":
             self.engine = RandomEngine()
         else:
-            self.engine = ModelEngine(args.ckpt, args.sims, args.cpuct, args.search)
+            self.engine = ModelEngine(args.ckpt, args.sims, args.cpuct, args.search, args.reuse,
+                                      args.fp16)
         self.analyzer = Analyzer(self.engine.mcts, self.engine.search == "batched")
 
         # board / history state
@@ -632,6 +646,8 @@ class App:
         self.board = chess.Board()
         self.moves, self.sans, self.evals, self.cursor = [], [], [None], 0
         self.disp_eval = 0.0
+        if self.engine.mcts is not None:
+            self.engine.mcts.clear_tree()
         self.toast("new game", CYAN)
         self.position_changed()
 
@@ -765,6 +781,8 @@ class App:
         self.start_board = b.copy()
         self.board = b
         self.moves, self.sans, self.evals, self.cursor = [], [], [None], 0
+        if self.engine.mcts is not None:
+            self.engine.mcts.clear_tree()
         self.toast("position loaded", GREEN)
         self.position_changed()
 
@@ -1257,7 +1275,7 @@ class App:
         snap = self.analyzer.snap
         live = snap and snap.get("cursor") == self.cursor
         rows = (snap["rows"][:self.st_lines.val]
-                if live and snap["rows"] and snap.get("done", 0) > 0 else None)
+                if live and snap["rows"] and snap.get("visits", 0) > 0 else None)
 
         pygame.draw.rect(s, SURF, EVAL_R, border_radius=10)
         pygame.draw.rect(s, BORDER, EVAL_R, 1, border_radius=10)
@@ -1278,9 +1296,9 @@ class App:
         elif not self.engine_on and not live:
             state = "engine off \u00b7 E to analyze"
         elif live and not snap.get("finished"):
-            state = f"analyzing {snap['done']}/{snap['total']}"
+            state = f"analyzing {snap['done']}/{snap['total']} \u00b7 {snap.get('visits', 0)} visits"
         elif live:
-            state = f"done \u00b7 {snap['total']} sims"
+            state = f"done \u00b7 {snap.get('visits', 0)} visits"
         else:
             state = "idle"
         side = self.autoplay_side()
@@ -1291,6 +1309,10 @@ class App:
         st = self.fonts["s"].render(state, True, st_col)
         s.blit(st, st.get_rect(midright=(EVAL_R.right - 14, EVAL_R.y + 24)))
         mode = "batched" if self.engine.search == "batched" else "simple"
+        if getattr(self.engine, "precision", "fp32") != "fp32":
+            mode += f" \u00b7 {self.engine.precision}"
+        if self.engine.mcts is not None and getattr(self.engine, "reuse", False):
+            mode += " \u00b7 reuse"
         nt = self.fonts["xs"].render(f"{self.engine.name} \u00b7 {mode}", True, TXT3)
         s.blit(nt, (EVAL_R.x + 14, EVAL_R.y + 44))
 
@@ -1558,11 +1580,14 @@ def main():
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--lines", "--topk", type=int, default=3)
     ap.add_argument("--search", choices=["simple", "batched"], default="simple",
-                    help="batched requires the fixed search.py")
+                    help="search mode: simple (one leaf per network call) or batched")
+    ap.add_argument("--reuse", action=argparse.BooleanOptionalAction, default=True,
+                    help="keep the analysis tree when the position advances "
+                         "(--no-reuse starts every position from scratch)")
+    ap.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=None,
+                    help="half-precision inference (default: on for CUDA, off elsewhere)")
     args = ap.parse_args()
     args.lines = max(1, min(5, args.lines))
-    if args.search == "batched":
-        print("WARNING: --search batched needs the fixed search.py.", file=sys.stderr)
     App(args).run()
 
 

@@ -1,11 +1,15 @@
 """Benchmark simple vs batched search on a real checkpoint (run this on your GPU machine).
 
     uv run python bench_search.py --ckpt checkpoints/best.pt --sims 400
+    uv run python bench_search.py --ckpt checkpoints/best.pt --sims 400 --dtype fp32,fp16
 
 For each configuration it searches the same positions and reports simulations per second, time
 per move, how often it picks the same move as the simple search, and how similar the visit
 distributions are. Batching changes the search a little (that is the price of parallelism), so
 the number that finally matters is strength at equal TIME; see the SPRT command printed at the end.
+
+`--dtype` selects the inference precision (`auto` = fp16 on CUDA, fp32 elsewhere) and accepts a
+comma-separated list, so one run compares float32 against fp16/bf16 side by side.
 """
 import argparse
 import time
@@ -13,6 +17,7 @@ import time
 import chess
 import numpy as np
 
+from chessbot.model import resolve_precision
 from chessbot.search import MCTS, pick
 
 FENS = [
@@ -34,24 +39,28 @@ def visits(root):
     return {m.uci(): c.n for m, c in root.children.items()}
 
 
-def bench(model, device, sims, fens=FENS, configs=CONFIGS, log=print):
-    MCTS(model, device, 32, batched=True).search(chess.Board(fens[0]))      # warm-up (CUDA init)
-    results, ref = {}, {}
-    for name, kw in configs:
-        t_all = n_all = same = 0; overlap = []
-        for fen in fens:
-            m = MCTS(model, device, sims, **kw)           # fresh cache: honest per-position speed
-            t = time.perf_counter(); root = m.search(chess.Board(fen)); t_all += time.perf_counter() - t
-            n_all += sims
-            if name == "simple":
-                ref[fen] = root
-            else:
-                same += pick(root) == pick(ref[fen])
-                a, b = visits(root), visits(ref[fen]); overlap.append(sum(min(a[k], b[k]) for k in a) / sims)
-        results[name] = dict(sps=n_all / t_all, ms=1000 * t_all / len(fens), same=same, overlap=np.mean(overlap) if overlap else 1.0)
-        r = results[name]
-        log(f"{name:<12} {r['sps']:8.0f} sims/s  {r['ms']:7.0f} ms/move  "
-            f"{'(reference)' if name == 'simple' else f'same best move {same}/{len(fens)}, visit overlap {r['overlap']:.0%}'}")
+def bench(model, device, sims, fens=FENS, configs=CONFIGS, dtypes=("auto",), log=print):
+    results = {}
+    for dtype in dtypes:
+        label = resolve_precision(device, dtype)[2]
+        MCTS(model, device, 32, batched=True, dtype=dtype).search(chess.Board(fens[0]))  # warm-up
+        ref = {}
+        for name, kw in configs:
+            t_all = n_all = same = 0; overlap = []
+            for fen in fens:
+                m = MCTS(model, device, sims, dtype=dtype, **kw)   # fresh cache: honest speed
+                t = time.perf_counter(); root = m.search(chess.Board(fen)); t_all += time.perf_counter() - t
+                n_all += sims
+                if name == "simple":
+                    ref[fen] = root
+                else:
+                    same += pick(root) == pick(ref[fen])
+                    a, b = visits(root), visits(ref[fen]); overlap.append(sum(min(a[k], b[k]) for k in a) / sims)
+            key = f"{name} {label}"
+            results[key] = dict(sps=n_all / t_all, ms=1000 * t_all / len(fens), same=same, overlap=np.mean(overlap) if overlap else 1.0)
+            r = results[key]
+            log(f"{key:<18} {r['sps']:8.0f} sims/s  {r['ms']:7.0f} ms/move  "
+                f"{'(reference)' if name == 'simple' else f'same best move {same}/{len(fens)}, visit overlap {r['overlap']:.0%}'}")
     return results
 
 
@@ -61,13 +70,25 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="checkpoints/best.pt")
     ap.add_argument("--sims", type=int, default=400)
+    ap.add_argument("--dtype", default="auto",
+                    help="inference precision: auto, fp32, fp16, bf16 "
+                         "(comma-separated to compare, e.g. fp32,fp16)")
     args = ap.parse_args()
+    dtypes = [d.strip() for d in args.dtype.split(",") if d.strip()]
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    seen, uniq = set(), []
+    for d in dtypes:                       # "auto" and "fp16" are the same row on CUDA
+        label = resolve_precision(device, d)[2]
+        if label not in seen:
+            seen.add(label); uniq.append(d)
+    dtypes = uniq
     model = load_model(args.ckpt, device)
-    print(f"{args.ckpt} on {device}, {args.sims} sims per position, {len(FENS)} positions\n")
-    res = bench(model, device, args.sims)
-    best = max((k for k in res if k != "simple"), key=lambda k: res[k]["sps"])
-    print(f"\nfastest: {best} ({res[best]['sps'] / res['simple']['sps']:.1f}x the simple search)")
+    print(f"{args.ckpt} on {device}, {args.sims} sims per position, {len(FENS)} positions, "
+          f"dtype {','.join(dtypes)}\n")
+    res = bench(model, device, args.sims, dtypes=dtypes)
+    best = max((k for k in res if not k.startswith("simple")), key=lambda k: res[k]["sps"])
+    base = f"simple {resolve_precision(device, dtypes[0])[2]}"
+    print(f"\nfastest: {best} ({res[best]['sps'] / res[base]['sps']:.1f}x the simple search)")
     print("\nDoes the speedup turn into strength? Play batched against simple at EQUAL TIME, same weights:\n"
           f"  uv run python -m chessbot.eval --ckpt {args.ckpt} --opp-ckpt {args.ckpt} \\\n"
           "      --search batched --search2 simple --mode time --movetime 0.5 \\\n"
