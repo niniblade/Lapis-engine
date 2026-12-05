@@ -1,6 +1,6 @@
 """Regression tests for chessbot.search (simple + batched MCTS).  Run:  uv run python test_search.py
 Uses a deterministic fake network, so it needs no GPU or checkpoint."""
-import hashlib, random, sys, threading, time
+import contextlib, hashlib, io, random, sys, threading, time
 
 try:
     import torch
@@ -136,6 +136,240 @@ def worker(b):
 ts = [threading.Thread(target=worker, args=(b,)) for b in random_positions(3, seed=21)]
 [t.start() for t in ts]; [t.join() for t in ts]
 ok(not errs, f"no exceptions from concurrent searches {errs[:1]}")
+
+print("tree reuse")
+def line_in_tree(root):
+    """The most-visited (move, reply) pair the tree already searched, with the reply's node."""
+    best = None
+    for m, node in root.children.items():
+        if not node.children:
+            continue
+        for r, rn in node.children.items():
+            if rn.n > 0 and (best is None or rn.n > best[2].n):
+                best = (m, r, rn)
+    return best
+
+b = chess.Board()
+m = MCTS(FakeNet(), "cpu", sims=120, batch_size=8, batched=True, reuse=True)
+r1 = m.search(b)
+found = line_in_tree(r1)
+ok(found is not None, "the search expanded at least one reply to some move")
+mv, reply, child = found
+b2 = b.copy(); b2.push(mv); b2.push(reply)
+before = child.n
+r2 = m.search(b2, sims=40)
+ok(r2 is child, "reuse promotes the node of the played line to the root (same object)")
+ok(m.stats["reuse_hits"] == 1 and m.stats["reused_visits"] == before - 1,
+   f"reuse carries over the subtree's visits ({before - 1})")
+check_tree(r2)
+ok(set(r2.children) == set(b2.legal_moves),
+   "a reused root has exactly the legal moves as children")
+
+# Reuse must carry the statistics over unchanged (not recompute or rescale them).
+m0 = MCTS(FakeNet(), "cpu", sims=120, batch_size=8, batched=True, reuse=True)
+mv0, reply0, child0 = line_in_tree(m0.search(b))
+saved = (child0.n, child0.w)
+b0 = b.copy(); b0.push(mv0); b0.push(reply0)
+promoted = m0.search(b0, sims=50, stop=lambda: True, min_sims=0)      # zero new simulations
+ok(promoted is child0 and (promoted.n, promoted.w) == saved,
+   "a reused root keeps exactly the retained visits and value")
+
+# The simple search reuses too (it uses the same root acquisition).
+m1 = MCTS(FakeNet(), "cpu", sims=120, reuse=True)
+s1 = m1.search(b)
+mv1, reply1, child1 = line_in_tree(s1)
+b1 = b.copy(); b1.push(mv1); b1.push(reply1)
+ok(m1.search(b1, sims=30) is child1 and set(b1.legal_moves) == set(child1.children),
+   "the simple search reuses the played line as well")
+
+# A played move that was never searched: re-root at its (empty, zero-visit) node.
+m2 = MCTS(FakeNet(), "cpu", sims=60, batch_size=8, batched=True, reuse=True)
+r3 = m2.search(b)
+chosen = pick(r3)
+zero = [mm for mm, cc in r3.children[chosen].children.items() if cc.n == 0]
+b3 = b.copy(); b3.push(chosen); b3.push(zero[0])
+r4 = m2.search(b3, sims=30)
+ok(m2.stats["reuse_hits"] == 1 and r4.n == 31 and set(r4.children) == set(b3.legal_moves),
+   "an unvisited reply is reused and initialised exactly like a fresh root (30 + 1 root visit)")
+
+# summarize() is called with done=0 (and on such a re-rooted, not-yet-searched move), so it
+# must not assume the root was expanded.
+snap0 = summarize(chess.Board(), Node(1.0), 0)
+ok(snap0["rows"] == [] and snap0["visits"] == 0, "summarize handles an unexpanded root")
+
+# A different line / different start is a miss: fresh tree, exact simulation count.
+m3 = MCTS(FakeNet(), "cpu", sims=60, batch_size=8, batched=True, reuse=True)
+m3.search(b)
+other = b.copy(); other.push_uci("e2e4"); other.push_uci("c7c5"); other.push_uci("g1f3")
+r5 = m3.search(other, sims=25)
+ok(m3.stats["reuse_hits"] == 0 and r5.n == 26, "a different move prefix starts a fresh tree")
+m3.search(b, sims=10)                                   # m3's anchor is `other`; b is shorter
+ok(m3.stats["reuse_hits"] == 0, "a shorter move history (new game) is not reused")
+ok(m3._reuse_root(chess.Board("4k3/8/8/8/8/8/8/4K2R w K - 0 1")) is None,
+   "a different starting position is not reused")
+
+# Repetition history: the same FEN after a different (longer) move order is not the root.
+cycle = chess.Board()
+for u in ("g1f3", "g8f6", "f3g1", "f6g8"):
+    cycle.push_uci(u)
+ok(cycle.root().fen() == chess.Board().root().fen() and cycle.is_repetition(2),
+   "the cycle board starts from the same position but has a repeated history")
+m4 = MCTS(FakeNet(), "cpu", sims=1, batch_size=1, batched=True, reuse=True)
+m4.search(chess.Board())
+ok(m4._reuse_root(cycle) is None, "a same-FEN position with a longer history is not the root")
+
+# Off by default; per-call override works; clear_tree() forgets everything.
+m5 = MCTS(FakeNet(), "cpu", sims=40, batch_size=8, batched=True)
+m5.search(b); m5.search(b)
+ok(m5.stats["reuse_hits"] == 0, "reuse is off by default (callers search from scratch)")
+m5.stats["reuse_hits"] = 0
+m5.search(b, reuse=True); m5.search(b, reuse=True)
+ok(m5.stats["reuse_hits"] == 1, "reuse=True can be passed per search")
+m5.clear_tree()
+ok(m5._reuse_root(b) is None, "clear_tree() drops the retained subtree")
+try:
+    m5.search(chess.Board("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"), reuse=True)
+    ok(False, "no error")
+except ValueError:
+    ok(True, "a terminal position still raises ValueError on the reuse path")
+
+print("tree reuse in the uci loop")
+from chessbot.uci_server import UciServer           # imports torch through model.py
+
+def uci_go(srv, line):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        srv.handle(line)
+    for ln in out.getvalue().splitlines():
+        if ln.startswith("bestmove"):
+            return ln.split()[1]
+    return None
+
+srv = UciServer(None, "cpu", sims=80, c_puct=1.5, search="batched", batch_size=8, reuse=True)
+srv.mcts = MCTS(FakeNet(), "cpu", sims=80, batch_size=8, batched=True, reuse=True)
+srv.handle("position startpos")
+bm = uci_go(srv, "go nodes 80")
+ok(bm is not None and chess.Move.from_uci(bm) in chess.Board().legal_moves,
+   "go returns a legal bestmove")
+pair = line_in_tree(srv.mcts._tree_root)
+ok(pair is not None, "the uci search produced a visited line")
+mv, reply, node = pair
+before = node.n
+srv.handle(f"position startpos moves {mv.uci()} {reply.uci()}")
+uci_go(srv, "go nodes 40")
+ok(srv.mcts.stats["reuse_hits"] == 1 and srv.mcts.stats["reused_visits"] == before - 1,
+   "the uci loop continues from the previous move's tree")
+srv.handle("ucinewgame")
+ok(srv.mcts._tree_root is None, "ucinewgame drops the retained tree")
+uci_go(srv, "go nodes 40")
+ok(srv.mcts.stats["reuse_hits"] == 1, "no reuse after ucinewgame")
+
+print("gui2 analyzer (reuse across positions)")
+from chessbot.gui2 import Analyzer
+
+def wait_done(a, timeout=15.0):
+    t0 = time.time()
+    while a.state == "running" and time.time() - t0 < timeout:
+        time.sleep(0.005)
+    return a.state
+
+gm = MCTS(FakeNet(), "cpu", sims=40, batch_size=8, batched=True, reuse=True)
+an = Analyzer(gm, batched=True)
+start = chess.Board()
+an.start(start, 0)
+ok(wait_done(an) == "done" and an.snap["visits"] == 40 and an.snap["done"] == 40,
+   "the analyzer finishes a search and reports its visits")
+old_root = an.root
+mv = pick(old_root)
+node = old_root.children[mv]
+reply = max(node.children, key=lambda m: node.children[m].n) if node.children else None
+ok(reply is not None, "the analyzer's tree has a visited reply to play on")
+before = node.children[reply].n
+carried = before - 1                       # root visits = the children's visits
+nxt = start.copy(); nxt.push(mv); nxt.push(reply)
+an.start(nxt, 2)
+wait_done(an)
+ok(gm.stats["reuse_hits"] == 1 and an.root is node.children[reply],
+   "the analyzer reuses the tree after a move is played")
+ok(an.snap["visits"] == carried + 40 and an.snap["cursor"] == 2,
+   f"the analyzer continues the visits on the new position ({carried} + 40)")
+an.start(chess.Board("4k3/8/8/8/8/8/8/4K2R w K - 0 1"), 0)
+wait_done(an)
+ok(gm.stats["reuse_hits"] == 1 and an.snap["visits"] == 40,
+   "a new position (different base) starts a fresh analysis tree")
+
+# Playing a move the engine never searched used to crash the progress snapshot
+# ("NoneType has no attribute items") and show "search failed" in the GUI.
+an.start(start, 0)
+wait_done(an)
+unvisited = [mm for mm, cc in an.root.children.items() if cc.n == 0]
+ok(bool(unvisited), "the analyzed position still has moves with zero visits")
+nxt = start.copy(); nxt.push(unvisited[0])
+an.start(nxt, 1)
+ok(wait_done(an) == "done" and an.err is None,
+   "playing a move the engine did not anticipate does not fail the analyzer")
+ok(an.root.children is not None and an.snap["visits"] == 40 and an.snap["cursor"] == 1,
+   "the unvisited move becomes a normal expanded root and the panel shows it")
+an.cancel()
+
+print("mixed precision (fp16 inference)")
+import torch
+from chessbot.model import autocast, resolve_precision
+
+ok(resolve_precision("cpu", None)[1:] == (None, "fp32"),
+   "auto precision keeps float32 on CPU (fp16 autocast is slower there)")
+ok(resolve_precision("cuda", None)[1:] == (torch.float16, "fp16"),
+   "auto precision selects float16 on CUDA")
+ok(resolve_precision("cpu", False)[2] == "fp32" and resolve_precision("cpu", True)[2] == "fp16",
+   "--fp16 / --no-fp16 map to fp16 / fp32")
+try:
+    resolve_precision("cpu", "fp8")
+    ok(False, "an unknown precision is rejected")
+except ValueError:
+    ok(True, "an unknown precision is rejected")
+
+class TinyChessNet(torch.nn.Module):
+    """Small conv/BN/linear/tanh net with the same output contract as the real model."""
+    def __init__(self):
+        super().__init__()
+        self.stem = torch.nn.Sequential(
+            torch.nn.Conv2d(18, 8, 3, padding=1, bias=False),
+            torch.nn.BatchNorm2d(8), torch.nn.ReLU())
+        self.policy = torch.nn.Linear(8 * 64, NUM_MOVES)
+        self.value = torch.nn.Sequential(torch.nn.Linear(8 * 64, 32), torch.nn.ReLU(),
+                                         torch.nn.Linear(32, 1), torch.nn.Tanh())
+
+    def forward(self, x):
+        h = self.stem(x).flatten(1)
+        return self.policy(h), self.value(h).squeeze(1)
+
+torch.manual_seed(0)
+tiny = TinyChessNet().eval()
+xs = torch.randn(8, 18, 8, 8)
+with torch.inference_mode():
+    l32, v32 = tiny(xs)
+    with autocast("cpu", "fp16"):
+        l16, v16 = tiny(xs)
+ok(torch.isfinite(l16).all() and torch.isfinite(v16).all(),
+   "fp16 autocast produces finite policy logits and values")
+ok((l32 - l16.float()).abs().max() < 1e-2 and (v32 - v16.float()).abs().max() < 1e-2,
+   "fp16 logits/values stay close to float32 (BatchNorm and tanh remain fp32)")
+ok((l32.argmax(1) == l16.argmax(1)).all(), "fp16 keeps the same argmax logits")
+
+p32 = MCTS(tiny, "cpu", sims=24, batch_size=8, batched=True, dtype="fp32")
+p16 = MCTS(tiny, "cpu", sims=24, batch_size=8, batched=True, dtype="fp16")
+ra, rb = p32.search(chess.Board()), p16.search(chess.Board())
+va, vb = visits(ra), visits(rb)
+overlap = sum(min(va[k], vb[k]) for k in va) / 24
+ok(all(np.isfinite([c.q() for c in rb.children.values()])) and np.isfinite(rb.q()),
+   "an fp16 search has no NaN/Inf values")
+ok(overlap > 0.8, f"fp16 and float32 searches agree ({overlap:.0%} visit overlap)")
+
+q1 = MCTS(tiny, "cpu", sims=12, dtype="fp16")
+q2 = MCTS(tiny, "cpu", sims=12, batch_size=1, batched=True, dtype="fp16")
+r1, r2 = q1.search(chess.Board()), q2.search(chess.Board())
+ok(visits(r1) == visits(r2),
+   "under fp16, batch_size=1 still matches the simple search exactly")
 
 print("speed (SIMULATED network: 4 ms per call + 0.1 ms per position - not your real GPU)")
 b = chess.Board(); res = {}

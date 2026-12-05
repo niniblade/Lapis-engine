@@ -11,6 +11,14 @@ How `go` is interpreted (an explicit `go` limit always beats the command-line de
 If both movetime and nodes are given, whichever limit is hit first stops the search.
 A minimum of MIN_SIMS simulations is always run so a tiny time budget still gives a real move,
 and a position with a single legal move is played immediately.
+
+Tree reuse is on by default: the subtree under the move actually played is kept for the next
+`go`, so the previous search is not thrown away (pass --no-reuse to search every move from
+scratch).  `--sims`/`go nodes` mean "new simulations" for the move being played, and
+`info nodes/nps` count those new simulations (the tree itself can be larger).
+
+Half precision (`--fp16`, default on CUDA) runs the network under torch.autocast; `--no-fp16`
+forces float32. On CPU the default is float32 (fp16 autocast is usually slower there).
 """
 import argparse
 import math
@@ -35,12 +43,14 @@ def load_model(ckpt, device):
 
 class UciServer:
     def __init__(self, model, device, sims, c_puct, movetime=None, nodes=None, search="simple",
-                 batch_size=16):
+                 batch_size=16, reuse=True, dtype=None):
         """movetime is in SECONDS here (command-line convention); UCI `go movetime` is ms.
         search: "simple" (original MCTS) or "batched" (batched leaf evaluation).
+        reuse:  keep the tree between `go` commands (the played line becomes the new root).
+        dtype:  inference precision (None/"auto": fp16 on CUDA, fp32 elsewhere).
         """
         self.mcts = MCTS(model, device, sims, c_puct, batch_size=batch_size,
-                         batched=(search == "batched"))
+                         batched=(search == "batched"), reuse=reuse, dtype=dtype)
         self.board = chess.Board()
         self.movetime = movetime
         self.nodes = nodes
@@ -58,6 +68,7 @@ class UciServer:
             print("readyok", flush=True)
         elif cmd == "ucinewgame":
             self.board = chess.Board()
+            self.mcts.clear_tree()
         elif cmd == "position":
             self._set_position(parts[1:])
         elif cmd == "go":
@@ -135,10 +146,13 @@ class UciServer:
         # stop() is purely time based; search() ignores it until MIN_SIMS simulations are done
         # (it is polled per simulation in simple mode and per batch in batched mode).
         stop = (lambda: time.time() - t0 >= seconds) if seconds is not None else None
+        before = self.mcts.stats["reused_visits"]
         root = self.mcts.search(self.board, sims=sims, stop=stop, min_sims=MIN_SIMS,
                                 batched=(self.search_mode == "batched"))
         dt = max(time.time() - t0, 1e-6)
-        n = sum(c.n for c in root.children.values())
+        # Visits carried over by tree reuse are free, so nodes/nps report only this move's work.
+        reused = self.mcts.stats["reused_visits"] - before
+        n = max(0, sum(c.n for c in root.children.values()) - reused)
         best = pick(root, 0.0)
         v = max(-0.999, min(0.999, root.q()))
         cp = int(400 * math.atanh(v))
@@ -159,13 +173,18 @@ def main():
     ap.add_argument("--search", choices=["simple", "batched"], default="simple",
                     help="search mode: simple (one leaf per network call) or batched")
     ap.add_argument("--batch-size", type=int, default=16, help="leaves per network call (batched)")
+    ap.add_argument("--reuse", action=argparse.BooleanOptionalAction, default=True,
+                    help="keep the search tree between moves (--no-reuse searches from scratch)")
+    ap.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=None,
+                    help="half-precision inference (default: on for CUDA, off elsewhere)")
     args = ap.parse_args()
 
     import torch
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     model = load_model(args.ckpt, device)
     srv = UciServer(model, device, args.sims, args.cpuct, movetime=args.movetime,
-                    nodes=args.nodes, search=args.search, batch_size=args.batch_size)
+                    nodes=args.nodes, search=args.search, batch_size=args.batch_size,
+                    reuse=args.reuse, dtype=args.fp16)
     for line in sys.stdin:
         line = line.strip()
         if line:

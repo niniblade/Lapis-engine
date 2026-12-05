@@ -79,6 +79,23 @@ root move. Two modes share one class:
   of 1 it reproduces the simple search exactly (tested), and on a GPU it reaches roughly 7,000-8,000
   simulations per second.
 
+**Tree reuse** (`search.py`). After a move is played, the subtree under it becomes the next root,
+so the previous search is not thrown away; this is on by default in the UCI engine, in `play.py`
+and in the analysis board (`--no-reuse` disables it). Reuse is accepted only along the exact same
+move history (same starting position and same moves), because repetition and 50-move scoring
+depend on the history, not just on the position: a transposition, a new game or a different line
+starts a fresh tree. The requested simulations then mean *new* simulations on top of the retained
+visits; the UCI `info nodes`/`nps` report only the work done for the current move, and the analysis
+board shows the total visits.
+
+**Half-precision inference** (`--fp16`, on by default on CUDA). Leaf evaluation runs the network
+under `torch.autocast`: conv/linear use fp16 (or bf16 with `--dtype bf16`) while BatchNorm, the
+policy softmax and the `tanh` value stay float32, so no weight conversion or checkpoint change is
+needed. On CPU the default is float32 (fp16 autocast is usually slower there); `--no-fp16` forces
+float32 everywhere. `bench_search.py --dtype fp32,fp16` compares both. On a laptop GPU fp16 cuts a
+single forward pass by up to ~3x, but the Python tree search dominates the batched loop, so
+end-to-end sims/s gains are modest today and grow with batch size and network size.
+
 **Learning from Stockfish** (`sf_label.py`). Human games only contain positions humans reach. This
 script lets the bot play (sampling its own moves, with a few random opening plies), and has
 Stockfish label **every position it visits** with its best move and evaluation. Training on that
@@ -87,12 +104,15 @@ loop). The output has the same format as the human dataset, so `train.py --data`
 
 **UCI engine** (`uci_server.py`). Exposes the bot over the standard UCI protocol: `go movetime`
 (milliseconds), `go nodes` (one simulation = one node), clock-based budgets, and `info nodes/nps/
-score` lines. This is what the evaluation harness drives, and it can be used from any UCI GUI.
+score` lines, plus tree reuse between moves (`ucinewgame` clears it, `--no-reuse` turns it off).
+This is what the evaluation harness drives, and it can be used from any UCI GUI.
 
 **Analysis board** (`gui2.py`). A pygame board where you play both sides and use the engine as a
 tool: live search evaluation, an evaluation bar and graph, top-move arrows, a move list with
 navigation through the game history, a one-shot "best move" button, optional autoplay for either
-side, board flip, and copy/load of FEN and PGN. A simpler play-against-the-bot viewer is in `gui.py`.
+side, board flip, and copy/load of FEN and PGN. Its analysis keeps the search tree when the game
+advances, so playing a move continues the previous search (`--no-reuse` starts over; new game /
+load FEN always do). A simpler play-against-the-bot viewer is in `gui.py`.
 
 ## Quick start
 
@@ -134,7 +154,9 @@ uv run python -m chessbot.play --ckpt checkpoints/best.pt --sims 800 --search ba
 uv run python -m chessbot.play --ckpt checkpoints/best.pt --sims 800 --search batched --vs stockfish --engine "$SF"
 ```
 `--sims 0` plays the raw policy with no search (fast, much weaker). `--search batched` is much
-faster than the default `simple`. (The analysis board currently uses the simple search.)
+faster than the default `simple`; the analysis board and `play.py` also keep their search tree
+between moves unless you pass `--no-reuse`. `--fp16`/`--no-fp16` select the inference precision
+(default: on for CUDA, off elsewhere); `bench_search.py --dtype fp32,fp16` measures the difference.
 
 ### 4. Improve with Stockfish-labelled data
 ```bash
@@ -178,6 +200,11 @@ uv run python -m chessbot.eval --ckpt checkpoints/best.pt --sims 400 --search ba
 # two checkpoints head to head, stop when the SPRT decides
 uv run python -m chessbot.eval --ckpt checkpoints/new.pt --opp-ckpt checkpoints/best.pt \
     --mode time --movetime 0.5 --search batched --games 400 --book assets/book.pgn --sprt 0 10
+
+# A/B tree reuse itself: same weights, same search, one side keeps its tree
+uv run python -m chessbot.eval --ckpt checkpoints/best.pt --opp-ckpt checkpoints/best.pt \
+    --mode time --movetime 0.5 --search batched --reuse --no-reuse2 --games 400 \
+    --book assets/book.pgn --sprt 0 10
 
 # compare the two search modes with identical weights, equal time per move
 uv run python -m chessbot.eval --ckpt checkpoints/best.pt --opp-ckpt checkpoints/best.pt \
@@ -233,7 +260,7 @@ chessbot/
 ```bash
 uv run python sanity_check.py    # encoding round-trip + mirror symmetry
 uv run python test_eval.py       # SPRT / confidence interval / UCI limits / book pairing
-uv run python test_search.py     # simple vs batched search, virtual loss, cache, thread safety
+uv run python test_search.py     # simple vs batched search, virtual loss, cache, tree reuse, threads
 uv run python bench_search.py --ckpt checkpoints/best.pt   # sims/s on your GPU (needs a checkpoint)
 ```
 `test_eval.py` needs no GPU, checkpoint or Stockfish. It exists because an earlier version of the
@@ -244,8 +271,9 @@ improvement); the tests keep them from coming back.
 
 - The search is written in Python. Batched evaluation makes it fast enough for thousands of
   simulations per second on a GPU, but it is still far slower than Stockfish or Leela.
-- No endgame tablebases, no opening book in play, no tree reuse between moves, and only a simple
-  clock heuristic in the UCI server.
+- No endgame tablebases, no opening book in play, and only a simple clock heuristic in the UCI
+  server. The analysis board keeps its tree between moves, but the simple `gui.py` viewer still
+  starts every position from scratch.
 - Strength is measured only against Stockfish's `UCI_Elo` handicap at short move times, so absolute
   strength (a real Elo) is not established.
 - The network has been trained on human games only so far. The Stockfish-labelling pipeline is
@@ -254,8 +282,8 @@ improvement); the tests keep them from coming back.
 ## Roadmap
 
 - Several rounds of Stockfish-labelled fine-tuning, each judged with a head-to-head SPRT
-- Syzygy tablebase probing, tree reuse, and move-time management
-- fp16 inference, a larger network, move-history input planes
+- Syzygy tablebase probing and move-time management
+- A larger network and move-history input planes
 - Running the engine as a Lichess bot for a public rating
 
 ## Acknowledgements

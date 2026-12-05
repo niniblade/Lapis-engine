@@ -1,8 +1,45 @@
 """THE SWAP POINT. Contract: (B, 18, 8, 8) float32 -> (policy_logits (B, NUM_MOVES), value (B,)).
 value is in [-1, 1] from the point of view of the side to move (+1 = side to move is winning)."""
+import contextlib
+
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from .encoding import PLANES, NUM_MOVES
+
+
+_AMP_DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16}
+
+
+def resolve_precision(device, dtype=None):
+    """-> (device_type, torch dtype or None, label) for inference.
+
+    dtype: None/"auto" -> float16 on CUDA, float32 everywhere else (CPU fp16 is slower than
+    fp32); True/False are the --fp16/--no-fp16 switches; "fp32"/"fp16"/"bf16" force one.
+    """
+    device_type = torch.device(device).type
+    if dtype is None or dtype == "auto":
+        dtype = "fp16" if device_type == "cuda" else "fp32"
+    elif dtype is True:
+        dtype = "fp16"
+    elif dtype is False:
+        dtype = "fp32"
+    if dtype == "fp32":
+        return device_type, None, "fp32"
+    if dtype not in _AMP_DTYPES:
+        raise ValueError(f"unknown precision {dtype!r}; use auto, fp32, fp16 or bf16")
+    return device_type, _AMP_DTYPES[dtype], dtype
+
+
+def autocast(device, dtype=None):
+    """Inference autocast context (a no-op for float32).
+
+    Autocast (rather than model.half()) keeps BatchNorm, softmax/reductions and tanh in float32,
+    which is what makes half precision safe here: only conv/linear run in fp16/bf16.
+    """
+    device_type, torch_dtype, _ = resolve_precision(device, dtype)
+    return (contextlib.nullcontext() if torch_dtype is None
+            else torch.autocast(device_type=device_type, dtype=torch_dtype))
 
 
 class ResBlock(nn.Module):

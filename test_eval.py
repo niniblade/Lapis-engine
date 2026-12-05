@@ -71,6 +71,10 @@ before = len(log); go(srv, "go", pos=f"position fen {b.fen()}")
 ok(len(log) == before, "single legal move is played without searching")
 ok("--sims" in E.bot_uci_cmd("c.pt", 50, 1.5) and "--movetime" not in E.bot_uci_cmd("c.pt", 50, 1.5),
    "eval passes --sims through to the server")
+ok("--fp16" in E.bot_uci_cmd("c.pt", 50, 1.5, fp16=True)
+   and "--no-fp16" in E.bot_uci_cmd("c.pt", 50, 1.5, fp16=False)
+   and "--fp16" not in E.bot_uci_cmd("c.pt", 50, 1.5, fp16=None),
+   "bot_uci_cmd forwards --fp16/--no-fp16 and leaves auto alone")
 
 print("book")
 tmp = Path(tempfile.mkdtemp()) / "b.pgn"; games = []

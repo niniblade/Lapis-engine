@@ -3,7 +3,7 @@ import argparse
 import chess, chess.engine
 import torch
 from .encoding import encode_input, pick_move
-from .model import build_model
+from .model import autocast, build_model
 from .search import MCTS
 
 
@@ -13,11 +13,14 @@ def load_model(ckpt, device):
     return model
 
 
-def make_mover(model, device, sims, c_puct, search="simple", batch_size=16):
+def make_mover(model, device, sims, c_puct, search="simple", batch_size=16, reuse=True, dtype=None):
     """Returns f(board, temperature) -> move.  sims=0: raw policy.  sims>0: MCTS.
     search: "simple" (original MCTS) or "batched" (batched leaf evaluation).
+    reuse:  keep the tree between moves (the played line becomes the new root).
+    dtype:  inference precision (None/"auto": fp16 on CUDA, fp32 elsewhere).
     """
-    mcts = (MCTS(model, device, sims, c_puct, batch_size=batch_size, batched=(search == "batched"))
+    mcts = (MCTS(model, device, sims, c_puct, batch_size=batch_size, batched=(search == "batched"),
+                 reuse=reuse, dtype=dtype)
             if sims > 0 else None)
 
     @torch.inference_mode()
@@ -25,7 +28,8 @@ def make_mover(model, device, sims, c_puct, search="simple", batch_size=16):
         if mcts is not None:
             return mcts.choose(board, temperature)
         x = torch.from_numpy(encode_input(board)).unsqueeze(0).to(device)
-        logits = model(x)[0][0].float().cpu().numpy()
+        with autocast(device, dtype):
+            logits = model(x)[0][0].float().cpu().numpy()
         return pick_move(logits, board, temperature)
     return mover
 
@@ -114,9 +118,14 @@ def main():
     ap.add_argument("--search", choices=["simple", "batched"], default="simple",
                     help="search mode: simple (original MCTS) or batched (batched leaf eval)")
     ap.add_argument("--batch-size", type=int, default=16, help="leaves per network call (batched)")
+    ap.add_argument("--reuse", action=argparse.BooleanOptionalAction, default=True,
+                    help="keep the search tree between moves (--no-reuse searches from scratch)")
+    ap.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=None,
+                    help="half-precision inference (default: on for CUDA, off elsewhere)")
     args = ap.parse_args()
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    mover = make_mover(load_model(args.ckpt, device), device, args.sims, args.cpuct, args.search, args.batch_size)
+    mover = make_mover(load_model(args.ckpt, device), device, args.sims, args.cpuct, args.search,
+                       args.batch_size, args.reuse, args.fp16)
     (vs_human if args.vs == "human" else vs_stockfish)(mover, args)
 
 
