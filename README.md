@@ -182,6 +182,29 @@ uv run python -m chessbot.train --data data/processed data/sf1 \
 Compare the result with the previous checkpoint using the head-to-head evaluation below rather
 than validation loss, because the validation mix changes when you add data.
 
+### 5. DAgger rounds (collect -> label -> train)
+`chessbot.dagger` runs one Dataset-Aggregation round at a time. Every round is immutable: the
+harvest (`data/dagger/harvest/round_NN.jsonl`) and the Stockfish-labelled shard
+(`data/dagger/round_NN/`, same format as `data/processed`) are written once and never
+overwritten. Fine-tuning mixes the baseline Lichess shard with **all** completed rounds
+(`D_0 ∪ D_1 ∪ ...`), upweighting the new data, and uses a gentle cosine schedule:
+
+```bash
+uv run python -m chessbot.dagger --round auto --engine "$SF" --games 200 --nodes 20000 \
+    --jobs 8 --baseline-weight 1.0 --dagger-weight 3.0 --epochs 3
+uv run python -m chessbot.dagger --stage label --round 03 --engine "$SF"
+uv run python -m chessbot.dagger --stage train --round 03 --no-holdout
+uv run python -m chessbot.dagger --dry-run --round 03 --engine "$SF"   # print the commands
+```
+
+`dagger_collect.py` plays rollouts with the current checkpoint (opening book, temperature and
+opt-in Dirichlet root noise) and deduplicates positions with a persistent BLAKE2b index of the
+canonical board, so a position and its colour mirror collapse into one sample and later rounds
+never re-label old positions. `dagger_label.py` runs `--jobs` single-threaded Stockfish
+processes, replays each position's move history (repetition and the 50-move rule are
+history-dependent) and writes hard best-move targets with `tanh(cp/400)` values, mates clamped
+to ±1.
+
 ### Use it as a UCI engine
 ```bash
 uv run python -m chessbot.uci_server --ckpt checkpoints/best.pt --search batched --sims 800
@@ -254,6 +277,10 @@ chessbot/
 │   ├── search.py         PUCT Monte-Carlo Tree Search
 │   ├── time_manager.py   soft/hard clock budgets, panic mode, `go` parsing
 │   ├── sf_label.py       Stockfish-labelled data from the bot's own games
+│   ├── dagger.py         one DAgger round: collect -> label -> weighted fine-tune
+│   ├── dagger_collect.py self-play rollouts with dedup (DAgger step A)
+│   ├── dagger_label.py   parallel Stockfish labelling -> immutable shards (step B)
+│   ├── mock_engine.py    deterministic fake UCI engine for the DAgger tests
 │   ├── uci_server.py     UCI engine wrapper
 │   ├── eval.py           match harness (Stockfish ladder, head-to-head, SPRT)
 │   ├── match_stats.py    Elo / confidence interval / SPRT math
@@ -266,6 +293,7 @@ chessbot/
 ├── sanity_check.py       encoding tests (run after ANY encoding change)
 ├── test_eval.py          regression tests for the evaluation harness
 ├── test_search.py        regression tests for the search
+├── test_dagger.py        regression tests for the DAgger pipeline
 ├── bench_search.py       simple vs batched speed benchmark
 ├── explore_data.py       data exploration helper
 └── pyproject.toml
