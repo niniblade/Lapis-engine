@@ -98,6 +98,11 @@ cmd = E.build_cutechess_cmd(a, elo=1500)
 ok(all(" " not in c for c in cmd), "no argv element contains a space (each key=value is its own argument)")
 ok("option.UCI_Elo=1500" in cmd and "option.UCI_LimitStrength=true" in cmd, "Stockfish options use option.Name=value")
 ok(E.CUTE_SCORE_RE.findall("Score of bot vs sf: 12 - 8 - 5  [0.580] 25") == [("12", "8", "5")], "parses cutechess 'Score of' line")
+ok(E.parse_tc("60+0.6") == (60.0, 0.6) and E.parse_tc("60") == (60.0, 0.0),
+   "clock time controls parse as BASE+INC seconds")
+a.mode, a.tc, a.movestogo = "clock", "60+0.6", None
+cmd = E.build_cutechess_cmd(a, elo=1500)
+ok("tc=60+0.6" in cmd, "cutechess clock mode passes a real time control")
 
 print("python backend smoke test (random engines, 4 games)")
 out = subprocess.run([sys.executable, "-m", "chessbot.eval", "--bot-cmd", "python -m chessbot.random_engine",

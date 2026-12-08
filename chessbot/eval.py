@@ -11,6 +11,8 @@ Modes: how each side is limited
          (what your earlier hand-run matches did; the default)
   time   both sides get --movetime seconds per move (the bot's sims/s then decides its strength)
   nodes  both sides get --nodes (for the bot, 1 node == 1 simulation)
+  clock  both sides play a real clock: --tc BASE+INC (seconds), optionally --movestogo N.
+         This exercises the bot's dynamic time management (`go wtime/btime/winc/binc`).
 
 Examples
   uv run python -m chessbot.make_book --pgn data/raw/2014-01.pgn.zst --out assets/book.pgn
@@ -38,6 +40,7 @@ import chess.engine
 import chess.pgn
 
 from .match_stats import evaluate, sprt_status
+from .time_manager import parse_tc
 
 
 # -------------------------------------------------------------------- book ----
@@ -140,6 +143,9 @@ def build_cutechess_cmd(args, elo=None) -> list[str]:
         cmd += _cute_engine("sf", _split_cmd(args.opponent), opts)
     if args.mode == "time":
         cmd += ["-each", f"st={args.movetime}"]
+    elif args.mode == "clock":
+        base, inc = parse_tc(args.tc)
+        cmd += ["-each", f"tc={base:g}+{inc:g}"]
     elif args.mode == "nodes":
         cmd += ["-each", "tc=inf", f"nodes={args.nodes}"]
     else:
@@ -192,6 +198,13 @@ def _limit(args, who):
     return chess.engine.Limit(time=args.movetime)
 
 
+def _clock_limit(args, clocks, incs):
+    """A real clock limit: python-chess turns this into `go wtime/btime/winc/binc`."""
+    return chess.engine.Limit(white_clock=clocks[chess.WHITE], black_clock=clocks[chess.BLACK],
+                              white_inc=incs[chess.WHITE], black_inc=incs[chess.BLACK],
+                              remaining_moves=args.movestogo)
+
+
 def run_python(args, elo=None):
     reuse_bot, reuse_opp = reuse_flags(args)
     fp16_bot, fp16_opp = fp16_flags(args)
@@ -213,23 +226,41 @@ def run_python(args, elo=None):
 
     w = d = l = capped = 0
     bot_nps, bot_ms = [], []
+    clock_mode = args.mode == "clock"
+    if clock_mode:
+        base, inc = parse_tc(args.tc)
+        clocks = {chess.WHITE: base, chess.BLACK: base}
+        incs = {chess.WHITE: inc, chess.BLACK: inc}
     try:
         for g in range(args.games):
             board = chess.Board(book_for_game(book, g))
             bot_side = chess.WHITE if g % 2 == 0 else chess.BLACK
+            flagged = None
             while not board.is_game_over(claim_draw=True) and board.ply() < args.max_plies:
                 is_bot = board.turn == bot_side
                 eng, who = (bot, "bot") if is_bot else (opp, opp_who)
+                mover = board.turn
                 t0 = time.time()
-                res = eng.play(board, _limit(args, who), info=chess.engine.INFO_ALL)
+                limit = _clock_limit(args, clocks, incs) if clock_mode else _limit(args, who)
+                res = eng.play(board, limit, info=chess.engine.INFO_ALL)
+                elapsed = time.time() - t0
+                if clock_mode:
+                    clocks[mover] = clocks[mover] - elapsed + incs[mover]
                 if is_bot:
-                    bot_ms.append((time.time() - t0) * 1000)
+                    bot_ms.append(elapsed * 1000)
                     if res.info.get("nps"):
                         bot_nps.append(res.info["nps"])
                 board.push(res.move)
-            r = board.result(claim_draw=True)
-            if r == "*":
-                r, capped = "1/2-1/2", capped + 1          # ply cap -> draw
+                if clock_mode and clocks[mover] < 0:
+                    flagged = mover
+                    break
+            if flagged is not None:                       # ran out of time -> loss on time
+                r = "0-1" if flagged == chess.WHITE else "1-0"
+                print(f"note: {'white' if flagged == chess.WHITE else 'black'} flagged")
+            else:
+                r = board.result(claim_draw=True)
+                if r == "*":
+                    r, capped = "1/2-1/2", capped + 1      # ply cap -> draw
             bot_win = "1-0" if bot_side == chess.WHITE else "0-1"
             w += r == bot_win
             l += r == ("0-1" if bot_side == chess.WHITE else "1-0")
@@ -289,8 +320,10 @@ def main():
     ap.add_argument("--games", type=int, default=100)
     ap.add_argument("--book", default=None, help="PGN of opening games (see make_book)")
     ap.add_argument("--book-depth", type=int, default=10)
-    ap.add_argument("--mode", choices=["sims", "time", "nodes"], default="sims")
+    ap.add_argument("--mode", choices=["sims", "time", "nodes", "clock"], default="sims")
     ap.add_argument("--movetime", type=float, default=0.05, help="seconds per move (Stockfish / time mode)")
+    ap.add_argument("--tc", default="60+0.6", help="clock mode time control BASE+INC in seconds")
+    ap.add_argument("--movestogo", type=int, default=None, help="clock mode: moves to the next control")
     ap.add_argument("--nodes", type=int, default=1000)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--concurrency", type=int, default=1, help="cutechess only; keep 1 with a GPU bot")

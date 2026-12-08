@@ -26,6 +26,9 @@ Conventions
   * A terminal position is scored exactly (checkmate -1, draws 0), not by the network.
   * `search(..., stop=fn)`: fn() is polled between simulations (simple) / between batches
     (batched); it is ignored until `min_sims` simulations are done.
+  * `search(..., root_noise=(eps, alpha))` (default None): opt-in AlphaZero-style Dirichlet
+    noise mixed into the root's policy priors when it is first expanded (rollout diversity);
+    a reused root keeps the priors it was expanded with.
   * With reuse the requested `sims` are *new* simulations on top of the retained visits.
   * dtype selects the inference precision (None/"auto": fp16 on CUDA, fp32 elsewhere). The model
     call runs under torch.autocast, so BatchNorm/reductions stay float32; the policy softmax and
@@ -75,6 +78,22 @@ def _pv(board, move, node, length):
         if node.n == 0:
             break
     return sans
+
+
+def clear_winner(root, min_visits=32, lead=2.0, margin=8.0, share=0.5):
+    """True when the most-visited root move already looks decided.
+
+    Used for soft time management: the search may stop at its soft limit once
+      n1 >= min_visits,  n1 >= lead * n2 + margin,  and  n1 >= share * total_visits.
+    It reads the *current* tree, so it works after tree reuse too (retained visits count).
+    """
+    children = root.children or {}
+    if len(children) < 2:
+        return False
+    visits = sorted((c.n for c in children.values()), reverse=True)
+    n1, n2 = visits[0], visits[1]
+    return (n1 >= min_visits and n1 >= lead * n2 + margin
+            and n1 >= share * sum(visits))
 
 
 def summarize(board, root, done, k=5, pv_len=6):
@@ -132,6 +151,20 @@ class MCTS:
     def _expand_with(node, moves, priors):
         node.children = {m: Node(float(p)) for m, p in zip(moves, priors)}
 
+    @staticmethod
+    def _add_root_noise(root, eps, alpha):
+        """Mix Dirichlet noise into the root's policy priors (opt-in via search(root_noise=...)).
+
+        Applied once, when the root's children are first expanded: a reused root keeps the
+        (already noised) priors it was expanded with, so noise never compounds. Uses the global
+        numpy RNG, like pick_move/pick; seed np.random for reproducible rollouts.
+        """
+        if not root.children:
+            return
+        noise = np.random.dirichlet([alpha] * len(root.children))
+        for c, e in zip(root.children.values(), noise):
+            c.prior = (1.0 - eps) * c.prior + eps * float(e)
+
     def _select(self, node):
         """PUCT: returns (move, child)."""
         sqrt_n = math.sqrt(max(1, node.n))
@@ -161,11 +194,15 @@ class MCTS:
         self._expand_with(node, moves, p)
         return v
 
-    def _search_simple(self, root, board, sims, stop, progress, every, min_sims):
+    def _search_simple(self, root, board, sims, stop, progress, every, min_sims,
+                       early_stop=None):
         done = 0
         for _ in range(sims):
-            if stop is not None and done >= min_sims and stop():
-                break
+            if done >= min_sims:
+                if stop is not None and stop():
+                    break
+                if early_stop is not None and early_stop(root):
+                    break
             node, path, pushed = root, [root], 0
             while node.children:
                 m, node = self._select(node)
@@ -329,12 +366,17 @@ class MCTS:
                 break
         return pending, finished
 
-    def _search_batched(self, root, board, sims, stop, progress, every, min_sims):
+    def _search_batched(self, root, board, sims, stop, progress, every, min_sims,
+                        early_stop=None, batch_size=None):
+        batch_size = self.batch_size if batch_size is None else max(1, int(batch_size))
         done, next_report = 0, every
         while done < sims:
-            if stop is not None and done >= min_sims and stop():
-                break
-            pending, finished = self._collect(root, board, min(self.batch_size, sims - done))
+            if done >= min_sims:
+                if stop is not None and stop():
+                    break
+                if early_stop is not None and early_stop(root):
+                    break
+            pending, finished = self._collect(root, board, min(batch_size, sims - done))
             if pending:
                 self._resolve(pending)
             done += finished + len(pending)
@@ -346,16 +388,21 @@ class MCTS:
 
     # ------------------------------------------------------------------- public
     def search(self, board, sims=None, stop=None, progress=None, every=10, batched=None,
-               min_sims=0, reuse=None):
+               min_sims=0, reuse=None, early_stop=None, batch_size=None, root_noise=None):
         """Returns the root Node (root.children[move] -> Node with .n visits).
 
         sims      simulations to run (default self.sims); with reuse these are *new* sims on
                   top of the visits carried over from the previous move
         stop      callable -> True aborts the search (honoured once `min_sims` are done)
+        early_stop callable(root) -> True stops early (soft limit; also gated by `min_sims`)
         progress  callable(root, sims_done), about every `every` simulations
         batched   True/False to override the mode chosen in the constructor
+        batch_size per-search override (e.g. 1 in low-time panic mode)
         reuse     continue from the previous search's tree if this board descends from it
                   exactly (default self.reuse)
+        root_noise None (default) or (eps, alpha): opt-in Dirichlet noise mixed into the root's
+                  policy priors when it is first expanded (rollout diversity). Default None
+                  changes nothing (see _add_root_noise).
         """
         sims = sims or self.sims
         batched = self.batched if batched is None else batched
@@ -382,10 +429,17 @@ class MCTS:
                     self._init_root(root, board)
                 else:
                     root.w, root.n = self._expand(root, board), 1
+                if root_noise is not None:
+                    self._add_root_noise(root, root_noise[0], root_noise[1])
             if progress:
                 progress(root, 0)
             run = self._search_batched if batched else self._search_simple
-            done = run(root, board, sims, stop, progress, every, min_sims)
+            if batched:
+                done = run(root, board, sims, stop, progress, every, min_sims,
+                           early_stop=early_stop, batch_size=batch_size)
+            else:
+                done = run(root, board, sims, stop, progress, every, min_sims,
+                           early_stop=early_stop)
             if progress:
                 progress(root, done)
             if reuse:

@@ -107,6 +107,20 @@ loop). The output has the same format as the human dataset, so `train.py --data`
 score` lines, plus tree reuse between moves (`ucinewgame` clears it, `--no-reuse` turns it off).
 This is what the evaluation harness drives, and it can be used from any UCI GUI.
 
+**Time management** (`time_manager.py`). With `go wtime/btime/winc/binc` (and optional
+`movestogo`) the engine splits the budget into a *soft* limit and a *hard* limit. The per-move
+share is `usable / moves_left + 0.8 * increment`, where `usable = clock - overhead`; the overhead
+(0.05-0.2 s) covers Python tree work, UCI I/O and one evaluation batch, so the engine never flags on
+latency. `moves_left` is `movestogo` when the GUI sends it, otherwise a phase estimate from the
+move number and piece count (about 40 at the start, 10 in a late endgame). The soft limit stops the
+search early once one root move has at least 32 visits, twice the runner-up's visits plus 8, and
+half of all root visits (it uses the current tree, so it also works after reuse); the hard limit
+is three times the soft limit (or soft + 0.25 s if that is larger), capped at 80% of the usable
+clock, and is the ceiling. When the clock is down to about eight
+increments the engine panics: a much smaller budget, a minimum of one simulation and batch size 1,
+so it always returns a move in time. An explicit `go movetime` or `go nodes` is honoured exactly as
+before, with no early stop.
+
 **Analysis board** (`gui2.py`). A pygame board where you play both sides and use the engine as a
 tool: live search evaluation, an evaluation bar and graph, top-move arrows, a move list with
 navigation through the game history, a one-shot "best move" button, optional autoplay for either
@@ -184,7 +198,8 @@ two checkpoints:
   `alpha = beta = 0.05`) that stops a head-to-head match as soon as one checkpoint is
   statistically better, and prints the decision and the evidence
 - limit modes: fixed simulations for the bot with timed Stockfish (`--mode sims`, default), equal
-  time (`--mode time`), or equal nodes (`--mode nodes`)
+  time (`--mode time`), equal nodes (`--mode nodes`), or a real clock (`--mode clock --tc 60+0.6`),
+  which exercises the engine's dynamic time management end to end
 
 ```bash
 export SF=/path/to/stockfish            # fish shell: set -x SF /path/to/stockfish
@@ -237,6 +252,7 @@ chessbot/
 │   ├── preprocess.py     Lichess PGN -> training tensors
 │   ├── train.py          training loop
 │   ├── search.py         PUCT Monte-Carlo Tree Search
+│   ├── time_manager.py   soft/hard clock budgets, panic mode, `go` parsing
 │   ├── sf_label.py       Stockfish-labelled data from the bot's own games
 │   ├── uci_server.py     UCI engine wrapper
 │   ├── eval.py           match harness (Stockfish ladder, head-to-head, SPRT)
@@ -260,7 +276,7 @@ chessbot/
 ```bash
 uv run python sanity_check.py    # encoding round-trip + mirror symmetry
 uv run python test_eval.py       # SPRT / confidence interval / UCI limits / book pairing
-uv run python test_search.py     # simple vs batched search, virtual loss, cache, tree reuse, threads
+uv run python test_search.py     # search, virtual loss, cache, reuse, time management, threads
 uv run python bench_search.py --ckpt checkpoints/best.pt   # sims/s on your GPU (needs a checkpoint)
 ```
 `test_eval.py` needs no GPU, checkpoint or Stockfish. It exists because an earlier version of the
@@ -271,9 +287,8 @@ improvement); the tests keep them from coming back.
 
 - The search is written in Python. Batched evaluation makes it fast enough for thousands of
   simulations per second on a GPU, but it is still far slower than Stockfish or Leela.
-- No endgame tablebases, no opening book in play, and only a simple clock heuristic in the UCI
-  server. The analysis board keeps its tree between moves, but the simple `gui.py` viewer still
-  starts every position from scratch.
+- No endgame tablebases and no opening book in play. The analysis board keeps its tree between
+  moves, but the simple `gui.py` viewer still starts every position from scratch.
 - Strength is measured only against Stockfish's `UCI_Elo` handicap at short move times, so absolute
   strength (a real Elo) is not established.
 - The network has been trained on human games only so far. The Stockfish-labelling pipeline is
@@ -282,7 +297,7 @@ improvement); the tests keep them from coming back.
 ## Roadmap
 
 - Several rounds of Stockfish-labelled fine-tuning, each judged with a head-to-head SPRT
-- Syzygy tablebase probing and move-time management
+- Syzygy tablebase probing
 - A larger network and move-history input planes
 - Running the engine as a Lichess bot for a public rating
 

@@ -312,6 +312,105 @@ ok(an.root.children is not None and an.snap["visits"] == 40 and an.snap["cursor"
    "the unvisited move becomes a normal expanded root and the panel shows it")
 an.cancel()
 
+print("dynamic time management")
+import chessbot.time_manager as T
+
+g = T.parse_go("go wtime 60000 btime 45000 winc 600 binc 300 movestogo 30 nodes 500 depth 9".split())
+ok(g["wtime"] == 60 and g["btime"] == 45 and g["winc"] == 0.6 and g["binc"] == 0.3
+   and g["nodes"] == 500 and g["movestogo"] == 30 and "depth" not in g,
+   "go parsing converts clock values to seconds and keeps counts, ignoring the rest")
+ok(T.parse_go("movetime 1500 junk wtime".split()) == {"movetime": 1.5},
+   "go parsing skips unknown tokens and missing values")
+ok(T.estimate_moves(chess.Board()) >= 35, "the opening estimates many moves left (~40)")
+ok(T.estimate_moves(chess.Board("4k3/8/8/8/8/8/8/4K2R w K - 0 40")) == 10,
+   "a late endgame estimates few moves left (clamped to 10)")
+ok(T.estimate_moves(chess.Board(), movestogo=25) == 25, "an explicit movestogo wins")
+
+base = chess.Board()
+clock = dict(wtime=60.0, btime=60.0, winc=0.6, binc=0.6, movestogo=30)
+b = T.allocate(base, clock, overhead=0.05)
+ok(b.early_stop and b.sims is None and 2.0 < b.soft < 3.0,
+   f"baseline allocation gives one move's share (soft {b.soft:.2f}s)")
+ok(b.soft < b.hard <= 0.8 * (60 - 0.05) and b.hard >= 3 * b.soft - 1e-9,
+   "the hard limit is a real ceiling, never past the usable clock")
+b0 = T.allocate(base, dict(wtime=60.0, btime=60.0, winc=0.0, binc=0.0, movestogo=30), overhead=0.05)
+ok(b0.soft < b.soft, "an increment raises the per-move budget")
+ok(b.hard <= 60 - 0.05, "the hard limit keeps the clock reserve")
+panic = T.allocate(base, dict(wtime=0.2, btime=60.0, winc=0.0, binc=0.0), overhead=0.05)
+ok(panic.panic and panic.min_sims == 1 and panic.soft < panic.hard <= 0.2,
+   "low time triggers panic mode: tiny budget, one simulation minimum")
+zero = T.allocate(base, dict(wtime=0.0, btime=60.0, winc=0.0, binc=0.0), overhead=0.05)
+ok(zero.panic and zero.soft > 0 and zero.hard >= zero.soft,
+   "a zero clock still yields a positive, safe budget")
+
+mt = T.allocate(base, dict(movetime=0.25), overhead=0.05)
+ok(mt.soft == mt.hard == 0.25 and not mt.early_stop and mt.min_sims == 16,
+   "explicit go movetime is unchanged (one exact limit, no early stop)")
+nd = T.allocate(base, dict(nodes=80), overhead=0.05)
+ok(nd.sims == 80 and nd.hard is None and not nd.early_stop,
+   "explicit go nodes is unchanged (an exact simulation count)")
+both = T.allocate(base, dict(movetime=0.25, nodes=80), overhead=0.05)
+ok(both.sims == 80 and both.hard == 0.25 and not both.early_stop,
+   "movetime + nodes together still stop at whichever limit comes first")
+bare = T.allocate(base, {}, default_sims=200, overhead=0.05)
+ok(bare.sims == 200 and not bare.early_stop, "a bare go still uses the command-line default")
+
+class StubMCTS:
+    def __init__(self):
+        self.sims, self.batch_size = 200, 8
+        self.stats = dict(reused_visits=0)
+        self.calls = []
+    def search(self, board, **kw):
+        self.calls.append(kw)
+        root = Node(1.0); root.children = {m: Node(0.1) for m in board.legal_moves}
+        next(iter(root.children.values())).n = 10; root.n = 11
+        return root
+
+srv = UciServer(None, "cpu", 200, 1.5); srv.mcts = StubMCTS()
+srv.handle("position startpos")
+uci_go(srv, "go wtime 60000 btime 60000 winc 600 binc 600 movestogo 30")
+c = srv.mcts.calls[-1]
+ok(c["stop"] is not None and c["early_stop"] is not None and c["min_sims"] >= 1,
+   "a clock go passes both a hard stop and a soft early stop into MCTS")
+uci_go(srv, "go movetime 100")
+c = srv.mcts.calls[-1]
+ok(c["stop"] is not None and c["early_stop"] is None and c["min_sims"] == 16,
+   "go movetime still passes only a hard time stop (backwards compatible)")
+uci_go(srv, "go nodes 80")
+c = srv.mcts.calls[-1]
+ok(c["sims"] == 80 and c["stop"] is None and c["early_stop"] is None,
+   "go nodes still passes an exact simulation count (backwards compatible)")
+
+def winner(*counts):
+    r = Node(1.0); r.children = {chess.Move.from_uci(u): Node(0.1)
+                                 for u in ("e2e4", "d2d4", "g1f3", "b1c3")[:len(counts)]}
+    for c, n in zip(r.children.values(), counts):
+        c.n = n
+    return r
+from chessbot.search import clear_winner
+ok(clear_winner(winner(100, 40)), "clear_winner fires when the best move is far ahead")
+ok(not clear_winner(winner(50, 45)), "clear_winner stays quiet when the top two are close")
+ok(not clear_winner(winner(10, 1)), "clear_winner respects the minimum visit count")
+
+stopped = []
+def early_true(root):
+    stopped.append(1)
+    return True
+m = MCTS(FakeNet(), "cpu", sims=200, batch_size=4, batched=True)
+r = m.search(chess.Board(), sims=200, min_sims=20, early_stop=early_true)
+ok(stopped and sum(c.n for c in r.children.values()) < 200,
+   "early_stop ends a batched search before its simulation cap")
+ok(sum(c.n for c in r.children.values()) >= 20,
+   "early_stop is not honoured before min_sims")
+net = FakeNet()
+m = MCTS(net, "cpu", sims=8, batch_size=16, batched=True)
+m.search(chess.Board(), sims=8, batch_size=1)
+ok(net.calls == net.items, "a per-search batch_size override evaluates one position per call")
+m = MCTS(FakeNet(), "cpu", sims=60, batch_size=4, batched=True)
+r = m.search(chess.Board(), sims=60, early_stop=early_true)
+ok(sum(c.n for c in r.children.values()) < 60,
+   "early_stop also works in batched mode with the default min_sims")
+
 print("mixed precision (fp16 inference)")
 import torch
 from chessbot.model import autocast, resolve_precision

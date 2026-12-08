@@ -4,9 +4,12 @@ eval harness, or a Lichess bot runner. Reads UCI on stdin, writes to stdout.
 Run:  uv run python -m chessbot.uci_server --ckpt checkpoints/best.pt --sims 200
 
 How `go` is interpreted (an explicit `go` limit always beats the command-line defaults):
-  go movetime T     T is in MILLISECONDS (UCI standard) -> search until T ms elapsed
+  go movetime T     T is in MILLISECONDS (UCI standard) -> search exactly until T ms elapsed
   go nodes N        N simulations                       -> (one simulation == one "node")
-  go wtime.. btime  clock given -> budget = remaining/30 + increment/2 (never > 40% of clock)
+  go wtime.. btime  clock given -> dynamic time management (see chessbot/time_manager.py):
+                    a soft limit (stop early once the best move is clearly ahead) and a hard
+                    limit (never exceed it), from the remaining clock, the increment and an
+                    estimate of the moves left; low on time it panics (fewer sims, batch size 1)
   go / go infinite  -> the defaults below: --movetime (seconds) > --nodes > --sims
 If both movetime and nodes are given, whichever limit is hit first stops the search.
 A minimum of MIN_SIMS simulations is always run so a tiny time budget still gives a real move,
@@ -28,7 +31,8 @@ import time
 import chess
 
 from .model import build_model
-from .search import MCTS, pick
+from .search import MCTS, clear_winner, pick
+from .time_manager import allocate, parse_go
 
 MIN_SIMS = 16
 UNLIMITED = 10 ** 9
@@ -55,6 +59,7 @@ class UciServer:
         self.movetime = movetime
         self.nodes = nodes
         self.search_mode = search
+        self._sps = 1000.0                         # conservative sims/s, updated from `info nps`
 
     # ------------------------------------------------------------------ protocol
     def handle(self, line: str) -> None:
@@ -99,38 +104,19 @@ class UciServer:
 
     # ---------------------------------------------------------------------- go
     def _parse_go(self, toks):
-        """-> dict with movetime (SECONDS), nodes, and clock values (seconds)."""
-        out = {}
-        keys = {"movetime": 1e-3, "wtime": 1e-3, "btime": 1e-3, "winc": 1e-3, "binc": 1e-3,
-                "nodes": 1, "movestogo": 1}
-        i = 0
-        while i < len(toks):
-            t = toks[i]
-            if t in keys and i + 1 < len(toks):
-                try:
-                    out[t] = float(toks[i + 1]) * keys[t]
-                except ValueError:
-                    pass
-                i += 2
-            else:
-                i += 1
-        return out
+        """-> dict with movetime/clock values in SECONDS, nodes/movestogo as numbers."""
+        return parse_go(toks)
+
+    def _overhead(self):
+        """Seconds to keep in reserve: Python tree work + UCI I/O, plus up to one batch."""
+        batch = self.mcts.batch_size if self.search_mode == "batched" else 1
+        return min(0.2, max(0.05, 0.05 + batch / max(1.0, self._sps)))
 
     def _budget(self, g):
-        """Resolve (seconds or None, sims cap) from the go parameters, then the defaults."""
-        seconds = g.get("movetime")
-        nodes = int(g["nodes"]) if "nodes" in g else None
-        if seconds is None and nodes is None:
-            me, inc = ("wtime", "winc") if self.board.turn == chess.WHITE else ("btime", "binc")
-            if me in g:
-                left, plus = g[me], g.get(inc, 0.0)
-                seconds = min(left / g.get("movestogo", 30) + plus / 2, 0.4 * left)
-                seconds = max(seconds, 0.01)
-        if seconds is None and nodes is None:           # bare `go`: command-line defaults
-            seconds, nodes = self.movetime, self.nodes
-            if seconds is None and nodes is None:
-                nodes = self.mcts.sims
-        return seconds, nodes
+        """Soft/hard time limits, sims and min_sims for this move (see time_manager)."""
+        return allocate(self.board, g, default_movetime=self.movetime, default_nodes=self.nodes,
+                        default_sims=self.mcts.sims, overhead=self._overhead(),
+                        min_sims=MIN_SIMS)
 
     def _go(self, toks: list[str]):
         legal = list(self.board.legal_moves)
@@ -140,19 +126,26 @@ class UciServer:
         if len(legal) == 1:
             print(f"bestmove {legal[0].uci()}", flush=True)
             return
-        seconds, nodes = self._budget(self._parse_go(toks))
-        sims = nodes if nodes is not None else UNLIMITED
+        budget = self._budget(self._parse_go(toks))
+        sims = budget.sims if budget.sims is not None else UNLIMITED
         t0 = time.time()
-        # stop() is purely time based; search() ignores it until MIN_SIMS simulations are done
-        # (it is polled per simulation in simple mode and per batch in batched mode).
-        stop = (lambda: time.time() - t0 >= seconds) if seconds is not None else None
+        # stop() is the hard limit; early_stop() is the soft limit and only fires when the top
+        # move is already decided. Both are ignored until budget.min_sims simulations are done.
+        stop = (lambda: time.time() - t0 >= budget.hard) if budget.hard is not None else None
+        early = None
+        if budget.early_stop:
+            soft = budget.soft
+            early = lambda root: time.time() - t0 >= soft and clear_winner(root)
         before = self.mcts.stats["reused_visits"]
-        root = self.mcts.search(self.board, sims=sims, stop=stop, min_sims=MIN_SIMS,
-                                batched=(self.search_mode == "batched"))
+        root = self.mcts.search(self.board, sims=sims, stop=stop, min_sims=budget.min_sims,
+                                batched=(self.search_mode == "batched"), early_stop=early,
+                                batch_size=1 if budget.panic else None)
         dt = max(time.time() - t0, 1e-6)
         # Visits carried over by tree reuse are free, so nodes/nps report only this move's work.
         reused = self.mcts.stats["reused_visits"] - before
         n = max(0, sum(c.n for c in root.children.values()) - reused)
+        if n:
+            self._sps = 0.7 * self._sps + 0.3 * (n / dt)
         best = pick(root, 0.0)
         v = max(-0.999, min(0.999, root.q()))
         cp = int(400 * math.atanh(v))
