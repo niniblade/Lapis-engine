@@ -51,6 +51,7 @@ from .encoding import encode_board, encode_input, move_to_index, pick_move
 from .eval import book_for_game, load_openings_pgn
 from .model import autocast, build_model
 from .search import MCTS, pick
+from .syzygy import SyzygyTablebase, default_syzygy_path
 
 
 def position_hash(board):
@@ -112,11 +113,12 @@ def _raw_policy_stats(model, device, dtype, board, temperature):
     return (float(value[0]), top, None), move
 
 
-def collect_game(model, device, args, seen, start_fen, game):
+def collect_game(model, device, args, seen, start_fen, game, tb=None):
     """One self-play game -> (harvest rows, new hashes, visited, skipped)."""
     board = chess.Board(start_fen)
     mcts = MCTS(model, device, args.sims, args.cpuct, batch_size=args.batch_size,
-                batched=(args.search == "batched"), reuse=args.reuse, dtype=args.fp16)
+                batched=(args.search == "batched"), reuse=args.reuse, dtype=args.fp16,
+                syzygy=tb)
     rows, new, hist = [], [], ""
     start_ply, visited, skipped = board.ply(), 0, 0
     while not board.is_game_over(claim_draw=True) and board.ply() < args.max_plies:
@@ -132,8 +134,13 @@ def collect_game(model, device, args, seen, start_fen, game):
             move = pick(root, temperature)
             value, top, share = _root_stats(root)
         else:
-            (value, top, share), move = _raw_policy_stats(model, device, args.fp16, board,
-                                                          temperature)
+            hit = tb.probe_root(board) if (tb is not None and tb.enabled) else None
+            if hit is not None:
+                move, value, _dtz = hit
+                top, share = move.uci(), None
+            else:
+                (value, top, share), move = _raw_policy_stats(model, device, args.fp16, board,
+                                                              temperature)
         visited += 1
         if is_trivial(board):
             skipped += 1
@@ -183,16 +190,29 @@ def main(argv=None):
     ap.add_argument("--round", default="auto", help="round number, or auto = next free")
     ap.add_argument("--out-dir", default="data/dagger/harvest")
     ap.add_argument("--seen", default="data/dagger/seen.hash")
+    ap.add_argument("--syzygy-path", default=None,
+                    help="Syzygy tablebase directory for the rollouts; default: SYZYGY_PATH, then "
+                         "assets/syzygy when it contains .rtbw files")
     args = ap.parse_args(argv)
     random.seed(args.seed)
     np.random.seed(args.seed)
     if args.dirichlet > 0 and args.sims == 0:
         ap.error("--dirichlet needs --sims > 0 (it perturbs MCTS root priors)")
+    if args.syzygy_path is None:
+        args.syzygy_path = default_syzygy_path()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = build_model().to(device).eval()
     model.load_state_dict(torch.load(args.ckpt, map_location=device)["model"])
     print(f"loaded {args.ckpt} on {device}, sims={args.sims}, search={args.search}")
+
+    tb = SyzygyTablebase(args.syzygy_path) if args.syzygy_path else None
+    if tb is not None:
+        if tb.enabled:
+            kind = "WDL+DTZ" if tb.has_dtz else "WDL"
+            print(f"syzygy: {args.syzygy_path} ({tb.max_pieces} pieces, {kind})")
+        else:
+            print(f"syzygy: disabled ({tb.reason})")
 
     book = None
     if args.book and Path(args.book).exists():
@@ -214,17 +234,22 @@ def main(argv=None):
     print(f"round {rnd:02d}: {len(seen):,} positions already in {seen_path}")
 
     total_rows = total_visited = total_skipped = 0
-    with open(out, "a") as fh:
-        for g in tqdm(range(args.games), desc=f"round {rnd:02d}"):
-            start = book_for_game(book, g) if book else chess.Board().fen()
-            rows, new, visited, skipped = collect_game(model, device, args, seen, start, g)
-            for r in rows:
-                fh.write(json.dumps(r) + "\n")
-            fh.flush()
-            append_seen(seen_path, new)
-            total_rows += len(rows)
-            total_visited += visited
-            total_skipped += skipped
+    try:
+        with open(out, "a") as fh:
+            for g in tqdm(range(args.games), desc=f"round {rnd:02d}"):
+                start = book_for_game(book, g) if book else chess.Board().fen()
+                rows, new, visited, skipped = collect_game(model, device, args, seen, start, g,
+                                                           tb=tb)
+                for r in rows:
+                    fh.write(json.dumps(r) + "\n")
+                fh.flush()
+                append_seen(seen_path, new)
+                total_rows += len(rows)
+                total_visited += visited
+                total_skipped += skipped
+    finally:
+        if tb is not None:
+            tb.close()
 
     meta = dict(round=rnd, ckpt=args.ckpt, games=args.games, sims=args.sims,
                 search=args.search, book=args.book if book else None,
@@ -232,6 +257,8 @@ def main(argv=None):
                 opening_temp=args.opening_temp, temp=args.temp, dirichlet=args.dirichlet,
                 dirichlet_alpha=args.dirichlet_alpha, seed=args.seed, rows=total_rows,
                 visited=total_visited, skipped=total_skipped,
+                syzygy_path=args.syzygy_path,
+                syzygy_max_pieces=tb.max_pieces if tb is not None else 0,
                 created=datetime.now().isoformat(timespec="seconds"))
     (out_dir / f"round_{rnd:02d}.meta.json").write_text(json.dumps(meta, indent=2))
     print(f"{out}: {total_rows:,} rows ({total_visited:,} visited, {total_skipped:,} "

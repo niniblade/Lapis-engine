@@ -32,6 +32,7 @@ import chess
 
 from .model import build_model
 from .search import MCTS, clear_winner, pick
+from .syzygy import SyzygyTablebase, default_syzygy_path
 from .time_manager import allocate, parse_go
 
 MIN_SIMS = 16
@@ -45,16 +46,33 @@ def load_model(ckpt, device):
     return model
 
 
+def parse_setoption(toks: list[str]):
+    """`setoption name X value Y Z` -> (name, value); value may contain spaces."""
+    if not toks or toks[0].lower() != "name":
+        return None, None
+    lower = [t.lower() for t in toks]
+    vi = lower.index("value") if "value" in lower else len(toks)
+    name = " ".join(toks[1:vi])
+    value = " ".join(toks[vi + 1:]) if vi < len(toks) else ""
+    return name, value
+
+
 class UciServer:
     def __init__(self, model, device, sims, c_puct, movetime=None, nodes=None, search="simple",
-                 batch_size=16, reuse=True, dtype=None):
+                 batch_size=16, reuse=True, dtype=None, syzygy_path=None):
         """movetime is in SECONDS here (command-line convention); UCI `go movetime` is ms.
         search: "simple" (original MCTS) or "batched" (batched leaf evaluation).
         reuse:  keep the tree between `go` commands (the played line becomes the new root).
         dtype:  inference precision (None/"auto": fp16 on CUDA, fp32 elsewhere).
+        syzygy_path: an explicit tablebase path.  None disables tablebases here (main()
+        resolves --syzygy-path / SYZYGY_PATH / assets/syzygy); an empty `setoption` value
+        disables them at runtime.
         """
+        self.syzygy_path = syzygy_path or None
+        self.syzygy = SyzygyTablebase(self.syzygy_path) if self.syzygy_path else None
         self.mcts = MCTS(model, device, sims, c_puct, batch_size=batch_size,
-                         batched=(search == "batched"), reuse=reuse, dtype=dtype)
+                         batched=(search == "batched"), reuse=reuse, dtype=dtype,
+                         syzygy=self.syzygy)
         self.board = chess.Board()
         self.movetime = movetime
         self.nodes = nodes
@@ -68,9 +86,13 @@ class UciServer:
         if cmd == "uci":
             print("id name chessbot")
             print("id author tiel-coder")
+            default = self.syzygy_path or ""
+            print(f"option name SyzygyPath type string default {default}".rstrip())
             print("uciok", flush=True)
         elif cmd == "isready":
             print("readyok", flush=True)
+        elif cmd == "setoption":
+            self._setoption(parts[1:])
         elif cmd == "ucinewgame":
             self.board = chess.Board()
             self.mcts.clear_tree()
@@ -79,8 +101,33 @@ class UciServer:
         elif cmd == "go":
             self._go(parts[1:])
         elif cmd == "quit":
+            if self.syzygy is not None:
+                self.syzygy.close()
             sys.exit(0)
-        # setoption / stop / ponderhit / debug ... -> ignored (search is synchronous)
+        # stop / ponderhit / debug ... -> ignored (search is synchronous)
+
+    def _setoption(self, toks: list[str]):
+        name, value = parse_setoption(toks)
+        if name is not None and name.lower() == "syzygypath":
+            self.set_syzygy_path(value)
+
+    def set_syzygy_path(self, path: str | None):
+        """(Re)load tablebases from `path`; an empty value disables them."""
+        path = (path or "").strip()
+        if self.syzygy is not None:
+            self.syzygy.close()
+        self.syzygy_path = path or None
+        self.syzygy = SyzygyTablebase(self.syzygy_path) if self.syzygy_path else None
+        self.mcts.syzygy = self.syzygy
+        if self.syzygy is None:
+            print("info string syzygy disabled", flush=True)
+        elif self.syzygy.enabled:
+            kind = "WDL+DTZ" if self.syzygy.has_dtz else "WDL"
+            print(f"info string syzygy {self.syzygy_path} "
+                  f"({self.syzygy.max_pieces} pieces, {kind})", flush=True)
+        else:
+            print(f"info string syzygy {self.syzygy_path} unavailable: {self.syzygy.reason}",
+                  flush=True)
 
     def _set_position(self, toks: list[str]):
         if toks and toks[0] == "startpos":
@@ -137,20 +184,28 @@ class UciServer:
             soft = budget.soft
             early = lambda root: time.time() - t0 >= soft and clear_winner(root)
         before = self.mcts.stats["reused_visits"]
+        tb_before = self.mcts.stats.get("tb_hits", 0)
+        tb_root_before = self.mcts.stats.get("tb_root_hits", 0)
         root = self.mcts.search(self.board, sims=sims, stop=stop, min_sims=budget.min_sims,
                                 batched=(self.search_mode == "batched"), early_stop=early,
                                 batch_size=1 if budget.panic else None)
         dt = max(time.time() - t0, 1e-6)
+        tb_hits = self.mcts.stats.get("tb_hits", 0) - tb_before
+        tb_root = self.mcts.stats.get("tb_root_hits", 0) - tb_root_before
         # Visits carried over by tree reuse are free, so nodes/nps report only this move's work.
         reused = self.mcts.stats["reused_visits"] - before
         n = max(0, sum(c.n for c in root.children.values()) - reused)
-        if n:
+        if tb_root:
+            n = 0                                  # an exact tablebase root costs no simulations
+        elif n:
             self._sps = 0.7 * self._sps + 0.3 * (n / dt)
         best = pick(root, 0.0)
         v = max(-0.999, min(0.999, root.q()))
         cp = int(400 * math.atanh(v))
-        print(f"info nodes {n} time {int(dt * 1000)} nps {int(n / dt)} "
-              f"score cp {cp} pv {best.uci()}", flush=True)
+        tb = f" tbhits {tb_hits}" if tb_hits else ""
+        depth = " depth 1" if tb_root else ""
+        print(f"info{depth} nodes {n} time {int(dt * 1000)} nps {int(n / dt)} "
+              f"score cp {cp}{tb} pv {best.uci()}", flush=True)
         print("bestmove", best.uci(), flush=True)
 
 
@@ -170,14 +225,26 @@ def main():
                     help="keep the search tree between moves (--no-reuse searches from scratch)")
     ap.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=None,
                     help="half-precision inference (default: on for CUDA, off elsewhere)")
+    ap.add_argument("--syzygy-path", default=None,
+                    help="Syzygy tablebase directory (default: SYZYGY_PATH, then "
+                         "assets/syzygy when it contains .rtbw files)")
     args = ap.parse_args()
 
     import torch
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     model = load_model(args.ckpt, device)
+    syzygy_path = args.syzygy_path if args.syzygy_path is not None else default_syzygy_path()
     srv = UciServer(model, device, args.sims, args.cpuct, movetime=args.movetime,
                     nodes=args.nodes, search=args.search, batch_size=args.batch_size,
-                    reuse=args.reuse, dtype=args.fp16)
+                    reuse=args.reuse, dtype=args.fp16, syzygy_path=syzygy_path)
+    if syzygy_path is not None:
+        if srv.syzygy is not None and srv.syzygy.enabled:
+            kind = "WDL+DTZ" if srv.syzygy.has_dtz else "WDL"
+            print(f"syzygy: {syzygy_path} ({srv.syzygy.max_pieces} pieces, {kind})",
+                  file=sys.stderr)
+        else:
+            reason = srv.syzygy.reason if srv.syzygy is not None else "not configured"
+            print(f"syzygy: disabled ({reason})", file=sys.stderr)
     for line in sys.stdin:
         line = line.strip()
         if line:

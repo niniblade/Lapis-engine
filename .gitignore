@@ -13,3 +13,6 @@ old_v1/
 *.zst
 *.pgn
 !assets/book.pgn
+assets/syzygy/
+*.rtbw
+*.rtbz

@@ -40,6 +40,7 @@ import chess.engine
 import chess.pgn
 
 from .match_stats import evaluate, sprt_status
+from .syzygy import default_syzygy_path
 from .time_manager import parse_tc
 
 
@@ -78,14 +79,17 @@ def book_for_game(book: list[str], g: int) -> str:
 
 # ----------------------------------------------------------------- commands ----
 def bot_uci_cmd(ckpt, sims, cpuct, device=None, search="simple", batch_size=16, reuse=True,
-                fp16=None) -> list[str]:
+                fp16=None, syzygy_path=None) -> list[str]:
     """The bot as a UCI engine. Limits come from the `go` command, `--sims` is the fallback.
-    fp16: True/False forces half/full precision; None leaves the server default (on for CUDA)."""
+    fp16: True/False forces half/full precision; None leaves the server default (on for CUDA).
+    syzygy_path: forwarded as --syzygy-path when set."""
     cmd = [sys.executable, "-m", "chessbot.uci_server", "--ckpt", ckpt,
            "--sims", str(sims), "--cpuct", str(cpuct), "--search", search,
            "--batch-size", str(batch_size), "--reuse" if reuse else "--no-reuse"]
     if fp16 is not None:
         cmd.append("--fp16" if fp16 else "--no-fp16")
+    if syzygy_path is not None:
+        cmd += ["--syzygy-path", str(syzygy_path)]
     if device:
         cmd += ["--device", device]
     return cmd
@@ -127,14 +131,15 @@ def build_cutechess_cmd(args, elo=None) -> list[str]:
            "-games", "2", "-rounds", str(math.ceil(args.games / 2)), "-srand", str(args.seed)]
     reuse_bot, reuse_opp = reuse_flags(args)
     fp16_bot, fp16_opp = fp16_flags(args)
+    tb = getattr(args, "syzygy_path", None)
     bot = _split_cmd(args.bot_cmd) if args.bot_cmd else bot_uci_cmd(
         args.bot_ckpt, args.sims, args.cpuct, args.device, args.search, args.batch_size,
-        reuse_bot, fp16_bot)
+        reuse_bot, fp16_bot, tb)
     cmd += _cute_engine("bot", bot, [f"dir={os.getcwd()}"])
     if args.opp_ckpt:
         cmd += _cute_engine("opp", bot_uci_cmd(args.opp_ckpt, args.sims2, args.cpuct, args.device,
                                                args.search2 or args.search, args.batch_size,
-                                               reuse_opp, fp16_opp),
+                                               reuse_opp, fp16_opp, tb),
                             [f"dir={os.getcwd()}"])
     else:
         opts = ["option.Threads=1", "option.Hash=16"]
@@ -208,13 +213,15 @@ def _clock_limit(args, clocks, incs):
 def run_python(args, elo=None):
     reuse_bot, reuse_opp = reuse_flags(args)
     fp16_bot, fp16_opp = fp16_flags(args)
+    tb = getattr(args, "syzygy_path", None)
     bot = _popen(_split_cmd(args.bot_cmd) if args.bot_cmd else bot_uci_cmd(
         args.bot_ckpt, args.sims, args.cpuct, args.device, args.search, args.batch_size,
-        reuse_bot, fp16_bot),
+        reuse_bot, fp16_bot, tb),
         args.startup_timeout)
     if args.opp_ckpt:
         opp = _popen(bot_uci_cmd(args.opp_ckpt, args.sims2, args.cpuct, args.device,
-                                 args.search2 or args.search, args.batch_size, reuse_opp, fp16_opp),
+                                 args.search2 or args.search, args.batch_size, reuse_opp,
+                                 fp16_opp, tb),
                      args.startup_timeout)
         opp_who = "opp_bot"
     else:
@@ -330,7 +337,12 @@ def main():
     ap.add_argument("--max-plies", type=int, default=400)
     ap.add_argument("--sprt", type=float, nargs=2, metavar=("ELO0", "ELO1"), default=None)
     ap.add_argument("--startup-timeout", type=float, default=15.0)
+    ap.add_argument("--syzygy-path", default=None,
+                    help="Syzygy tablebase directory for the bot(s); default: SYZYGY_PATH, then "
+                         "assets/syzygy when it contains .rtbw files")
     args = ap.parse_args()
+    if args.syzygy_path is None:
+        args.syzygy_path = default_syzygy_path()
     random.seed(args.seed)
     run = run_python if args.backend == "python" else run_cutechess
 

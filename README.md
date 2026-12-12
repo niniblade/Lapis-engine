@@ -9,7 +9,7 @@ A chess engine built from scratch in PyTorch. A residual convolutional network, 
 millions of Lichess positions, predicts **which move to play** (policy) and **who is winning**
 (value). An AlphaZero-style PUCT Monte-Carlo Tree Search uses both outputs to look ahead.
 Includes a UCI engine, an evaluation framework with proper statistics, a pipeline for learning
-from Stockfish, and an interactive analysis board.
+from Stockfish, optional 3-4-5 piece endgame tablebases, and an interactive analysis board.
 
 ![analysis board](docs/gui.png)
 
@@ -24,6 +24,7 @@ Stockfish's own `UCI_Elo` setting (see the note under the table).
 | Simple MCTS, 200 sims | Stockfish Elo 1500, 50 ms/move | 100 | 81 / 8 / 11 | **85.0%** |
 | Batched MCTS, 400 sims (~75 ms/move) | Stockfish Elo 1900, 50 ms/move | 200 | 90 / 52 / 58 | **58.0%** (+56 ± 42 Elo vs the 1900 setting) |
 | Batched MCTS, 0.3 s/move | Stockfish Elo 1900, 0.3 s/move (equal time) | 100 | 71 / 12 / 17 | **77.0%** |
+| DAgger round 03, 0.3 s/move | Stockfish Elo 2200, 0.3 s/move (equal time) | 100 | 53 / 25 / 22 | **65.5%** (`2311 ± 62` relative perf. Elo) |
 
 **Batched vs simple search** (same weights, 0.5 s per move each): 65 W / 9 D / 2 L in 76 games; the
 sequential test (SPRT, H0: +0 Elo, H1: +15 Elo) stopped early and accepted H1. The batched search
@@ -31,6 +32,25 @@ ran about 8,000 simulations per second, so it searches far deeper in the same ti
 
 Score grows with search: moving from 400 to roughly 2,000 simulations per move lifted the score
 against Stockfish 1900 from 58% to 77%.
+
+### DAgger progression (170,660 Stockfish-labelled positions)
+
+Three Dataset-Aggregation rounds were harvested from the bot's own games, labelled with Stockfish
+and fine-tuned on the union of the baseline Lichess shard plus every completed round. Each round
+was measured head-to-head against the previous checkpoint at 200 simulations per move:
+
+| Round | New positions | Head-to-head vs the previous round |
+|---|---|---|
+| 01 | 18,650 | **+29.6 Elo** |
+| 02 | 48,545 | **+74.1 Elo** |
+| 03 | 103,465 | **+49.0 Elo** |
+| **Cumulative** | **170,660** | **+152.7 Elo** vs `baseline_v2.pt` |
+
+The cumulative round-03 checkpoint (`checkpoints/dagger_round_03_from_base.pt`) also scored 65.5%
+(53 W / 25 D / 22 L) against Stockfish `UCI_Elo 2200` at `0.3 s/move`, running at about
+`5,940 sims/s`. As with the other rows, `UCI_Elo` is calibrated for long time controls, so the
+`2311 ± 62` figure is a relative performance rating for this short-movetime setup, not an absolute
+rating.
 
 > **How to read these numbers.** Stockfish's `UCI_Elo` is calibrated for long time controls, so at
 > these short move times the figures are *relative* results, not an absolute rating, and they are
@@ -96,6 +116,19 @@ float32 everywhere. `bench_search.py --dtype fp32,fp16` compares both. On a lapt
 single forward pass by up to ~3x, but the Python tree search dominates the batched loop, so
 end-to-end sims/s gains are modest today and grow with batch size and network size.
 
+**Syzygy endgame tablebases** (`syzygy.py`, optional). Positions with at most five pieces and no
+castling rights are probed through `chess.syzygy`. At the **root** the tablebase returns an exact
+move and value immediately: no simulations are burned and the network is never called, which the
+UCI server reports as `depth 1 ... nodes 0 tbhits 1`. Winning moves minimise DTZ (fastest
+conversion), losing moves maximise resistance, draws prefer a true draw over a cursed win, and
+captures/pawn moves break ties. At **leaves** the O(1) WDL probe returns an exact `+1 / 0 / -1`
+that is backed up instead of the network value, in both the simple and batched searches; the
+transposition cache cannot shadow it. The 50-move rule is applied everywhere: cursed wins and
+blessed losses (`wdl = ±1`), and any line whose zeroing move cannot happen before the counter
+reaches 100 (`halfmove_clock + |dtz| > 100`), score as a draw. `syzygy=None` leaves the search
+bit-identical to the pre-tablebase version. `tb_hits` / `tb_root_hits` are exposed in `MCTS.stats`
+and as `tbhits <n>` in UCI `info` lines.
+
 **Learning from Stockfish** (`sf_label.py`). Human games only contain positions humans reach. This
 script lets the bot play (sampling its own moves, with a few random opening plies), and has
 Stockfish label **every position it visits** with its best move and evaluation. Training on that
@@ -105,7 +138,9 @@ loop). The output has the same format as the human dataset, so `train.py --data`
 **UCI engine** (`uci_server.py`). Exposes the bot over the standard UCI protocol: `go movetime`
 (milliseconds), `go nodes` (one simulation = one node), clock-based budgets, and `info nodes/nps/
 score` lines, plus tree reuse between moves (`ucinewgame` clears it, `--no-reuse` turns it off).
-This is what the evaluation harness drives, and it can be used from any UCI GUI.
+`option name SyzygyPath type string` reloads tablebases at runtime, and `info ... tbhits <n>` reports
+how many positions were finished by the tablebase. This is what the evaluation harness drives, and
+it can be used from any UCI GUI.
 
 **Time management** (`time_manager.py`). With `go wtime/btime/winc/binc` (and optional
 `movestogo`) the engine splits the budget into a *soft* limit and a *hard* limit. The per-move
@@ -171,6 +206,24 @@ uv run python -m chessbot.play --ckpt checkpoints/best.pt --sims 800 --search ba
 faster than the default `simple`; the analysis board and `play.py` also keep their search tree
 between moves unless you pass `--no-reuse`. `--fp16`/`--no-fp16` select the inference precision
 (default: on for CUDA, off elsewhere); `bench_search.py --dtype fp32,fp16` measures the difference.
+
+### Endgame tablebases (optional)
+```bash
+# 3-4-5 piece Syzygy WDL + DTZ tables, ~984 MB (assets/syzygy/ is git-ignored)
+uv run python scripts/download_syzygy.py --out assets/syzygy --pieces 3,4,5
+
+# UCI engine: explicit path (or SYZYGY_PATH, or the default assets/syzygy)
+uv run python -m chessbot.uci_server --ckpt checkpoints/best.pt --search batched \
+    --sims 800 --syzygy-path assets/syzygy
+
+# eval / DAgger pick up --syzygy-path too (and auto-use assets/syzygy when present)
+uv run python -m chessbot.eval --ckpt checkpoints/best.pt --sims 400 --search batched \
+    --elo 1900 --games 100 --book assets/book.pgn --syzygy-path assets/syzygy
+```
+A UCI GUI can set the same path at runtime with
+`setoption name SyzygyPath value /path/to/assets/syzygy`; an empty value disables tablebases.
+`go nodes N` normally means exactly N simulations, but an exact tablebase root is returned
+immediately with `tbhits 1` and `nodes 0` (there is nothing left to search).
 
 ### 4. Improve with Stockfish-labelled data
 ```bash
@@ -275,6 +328,7 @@ chessbot/
 │   ├── preprocess.py     Lichess PGN -> training tensors
 │   ├── train.py          training loop
 │   ├── search.py         PUCT Monte-Carlo Tree Search
+│   ├── syzygy.py         optional 3-4-5 piece Syzygy WDL/DTZ probing
 │   ├── time_manager.py   soft/hard clock budgets, panic mode, `go` parsing
 │   ├── sf_label.py       Stockfish-labelled data from the bot's own games
 │   ├── dagger.py         one DAgger round: collect -> label -> weighted fine-tune
@@ -289,7 +343,11 @@ chessbot/
 │   ├── play.py           terminal play / quick match vs Stockfish
 │   ├── gui.py            simple play viewer
 │   └── gui2.py           analysis board
-├── assets/               piece images, opening book
+├── assets/               piece images, opening book, optional syzygy tables
+├── scripts/
+│   └── download_syzygy.py 3-4-5 piece Syzygy downloader (Lichess mirror)
+├── tests/
+│   └── test_syzygy.py    pytest: selection rules, MCTS/UCI wiring, real tables
 ├── sanity_check.py       encoding tests (run after ANY encoding change)
 ├── test_eval.py          regression tests for the evaluation harness
 ├── test_search.py        regression tests for the search
@@ -305,28 +363,33 @@ chessbot/
 uv run python sanity_check.py    # encoding round-trip + mirror symmetry
 uv run python test_eval.py       # SPRT / confidence interval / UCI limits / book pairing
 uv run python test_search.py     # search, virtual loss, cache, reuse, time management, threads
+uv run python test_dagger.py     # DAgger collect/label/train contracts
+uv run pytest                    # Syzygy tests (real-table tests skip without tables)
 uv run python bench_search.py --ckpt checkpoints/best.pt   # sims/s on your GPU (needs a checkpoint)
 ```
 `test_eval.py` needs no GPU, checkpoint or Stockfish. It exists because an earlier version of the
 harness had statistical bugs (for example, an SPRT that treated a single draw as proof of
-improvement); the tests keep them from coming back.
+improvement); the tests keep them from coming back. `tests/test_syzygy.py` uses synthetic probes
+for every selection rule and auto-skips the real-table cases unless `SYZYGY_PATH` or
+`assets/syzygy` contains tables.
 
 ## Limitations
 
 - The search is written in Python. Batched evaluation makes it fast enough for thousands of
   simulations per second on a GPU, but it is still far slower than Stockfish or Leela.
-- No endgame tablebases and no opening book in play. The analysis board keeps its tree between
-  moves, but the simple `gui.py` viewer still starts every position from scratch.
+- Endgame tablebases are optional and cover 3-4-5 pieces only; there is no opening book in play.
+  The analysis board keeps its tree between moves, but the simple `gui.py` viewer still starts every
+  position from scratch.
 - Strength is measured only against Stockfish's `UCI_Elo` handicap at short move times, so absolute
   strength (a real Elo) is not established.
-- The network has been trained on human games only so far. The Stockfish-labelling pipeline is
-  implemented but its effect has not been evaluated yet.
+- The DAgger gains are measured against the previous checkpoint at short move times; a longer
+  time-control or tournament result is still missing.
 
 ## Roadmap
 
-- Several rounds of Stockfish-labelled fine-tuning, each judged with a head-to-head SPRT
-- Syzygy tablebase probing
-- A larger network and move-history input planes
+- Several more rounds of Stockfish-labelled fine-tuning, each judged with a head-to-head SPRT
+- 6+ piece Syzygy tables and tablebase-aware tree reuse
+- Move-history input planes and a larger network
 - Running the engine as a Lichess bot for a public rating
 
 ## Acknowledgements

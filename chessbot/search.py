@@ -33,6 +33,10 @@ Conventions
   * dtype selects the inference precision (None/"auto": fp16 on CUDA, fp32 elsewhere). The model
     call runs under torch.autocast, so BatchNorm/reductions stay float32; the policy softmax and
     the values are converted to float32 before they enter the tree.
+  * `syzygy` (default None) is an optional `chessbot.syzygy.SyzygyTablebase`.  A root hit returns
+    the exact tablebase move/value immediately (no simulations, no network calls, `tb_root_hits`);
+    a leaf hit backs up an exact +1/0/-1 instead of calling the network (`tb_hits`).  Passing None
+    (or a disabled tablebase) is bit-identical to the previous behaviour.
 """
 import contextlib
 import math
@@ -112,11 +116,12 @@ def summarize(board, root, done, k=5, pv_len=6):
 
 class MCTS:
     def __init__(self, model, device, sims=200, c_puct=1.5, batch_size=16, cache_size=50_000,
-                 batched=False, reuse=False, dtype=None):
+                 batched=False, reuse=False, dtype=None, syzygy=None):
         """batched: the default mode for search()/choose() when they are not told otherwise.
         reuse:   keep the tree between moves and continue from the played line (see _reuse_root).
         dtype:   inference precision: None/"auto" (fp16 on CUDA, fp32 elsewhere), "fp16",
                  "bf16" or "fp32" (see model.resolve_precision).
+        syzygy:  optional SyzygyTablebase (see chessbot.syzygy); None disables tablebases.
         """
         self.model, self.device = model, device
         self.sims, self.c_puct = sims, c_puct
@@ -124,9 +129,11 @@ class MCTS:
         self.cache = OrderedDict()                 # key -> (value, moves, priors)
         self._lock = threading.Lock()              # the GUI may run two searches on one instance
         self._reuse_lock = threading.Lock()        # one reuse-enabled search at a time
-        self.stats = dict(nn_calls=0, nn_positions=0, cache_hits=0, reuse_hits=0, reused_visits=0)
+        self.stats = dict(nn_calls=0, nn_positions=0, cache_hits=0, reuse_hits=0,
+                          reused_visits=0, tb_hits=0, tb_root_hits=0)
         self.reuse = reuse
         self.dtype = dtype
+        self.syzygy = syzygy
         self.precision = resolve_precision(device, dtype)[2]
         self._tree_root = None                     # last returned root, kept for the next search
         self._tree_anchor = None                   # (root-position FEN, tuple of uci moves)
@@ -141,6 +148,30 @@ class MCTS:
                 or board.halfmove_clock >= 100 or board.is_repetition(2)):
             return 0.0
         return None
+
+    def _tb_leaf_value(self, board, tb):
+        """Exact tablebase value at a leaf, or None when the position is not covered.
+
+        The call is O(1) and never touches the network.  Only hits are counted in
+        `stats["tb_hits"]` (ineligible positions don't inflate the counter).
+        """
+        if tb is None or not getattr(tb, "enabled", False):
+            return None
+        v = tb.probe_wdl_value(board)
+        if v is not None:
+            self.stats["tb_hits"] += 1
+        return v
+
+    @staticmethod
+    def _tb_root(board, tb):
+        """Exact root move/value, or None. Never mutates `board`."""
+        if tb is None or not getattr(tb, "enabled", False):
+            return None
+        hit = tb.probe_root(board)
+        if hit is None:
+            return None
+        move, value, _dtz = hit
+        return move, float(value)
 
     @staticmethod
     def _backup(path, v):
@@ -195,7 +226,7 @@ class MCTS:
         return v
 
     def _search_simple(self, root, board, sims, stop, progress, every, min_sims,
-                       early_stop=None):
+                       early_stop=None, tb=None):
         done = 0
         for _ in range(sims):
             if done >= min_sims:
@@ -208,6 +239,8 @@ class MCTS:
                 m, node = self._select(node)
                 board.push(m); pushed += 1; path.append(node)
             v = self._terminal_value(board)
+            if v is None:
+                v = self._tb_leaf_value(board, tb)
             if v is None:
                 v = self._expand(node, board)
             self._backup(path, v)
@@ -329,7 +362,7 @@ class MCTS:
                 return None
         return node
 
-    def _collect(self, root, board, want):
+    def _collect(self, root, board, want, tb=None):
         """Select up to `want` leaves. Terminal positions and cache hits are finished on the
         spot; the rest are returned for one batched network call, each with a virtual loss
         applied along its path so the next selection avoids it."""
@@ -341,6 +374,8 @@ class MCTS:
                 board.push(m); pushed += 1; path.append(node)
             collision = False
             v = self._terminal_value(board)
+            if v is None:
+                v = self._tb_leaf_value(board, tb)
             if v is not None:
                 self._backup(path, v); finished += 1
             elif id(node) in pending_ids:           # already waiting for evaluation
@@ -367,7 +402,7 @@ class MCTS:
         return pending, finished
 
     def _search_batched(self, root, board, sims, stop, progress, every, min_sims,
-                        early_stop=None, batch_size=None):
+                        early_stop=None, batch_size=None, tb=None):
         batch_size = self.batch_size if batch_size is None else max(1, int(batch_size))
         done, next_report = 0, every
         while done < sims:
@@ -376,7 +411,7 @@ class MCTS:
                     break
                 if early_stop is not None and early_stop(root):
                     break
-            pending, finished = self._collect(root, board, min(batch_size, sims - done))
+            pending, finished = self._collect(root, board, min(batch_size, sims - done), tb=tb)
             if pending:
                 self._resolve(pending)
             done += finished + len(pending)
@@ -388,7 +423,8 @@ class MCTS:
 
     # ------------------------------------------------------------------- public
     def search(self, board, sims=None, stop=None, progress=None, every=10, batched=None,
-               min_sims=0, reuse=None, early_stop=None, batch_size=None, root_noise=None):
+               min_sims=0, reuse=None, early_stop=None, batch_size=None, root_noise=None,
+               syzygy=None):
         """Returns the root Node (root.children[move] -> Node with .n visits).
 
         sims      simulations to run (default self.sims); with reuse these are *new* sims on
@@ -403,13 +439,30 @@ class MCTS:
         root_noise None (default) or (eps, alpha): opt-in Dirichlet noise mixed into the root's
                   policy priors when it is first expanded (rollout diversity). Default None
                   changes nothing (see _add_root_noise).
+        syzygy    per-search override for self.syzygy (None keeps the constructor's tablebase).
         """
         sims = sims or self.sims
         batched = self.batched if batched is None else batched
         reuse = self.reuse if reuse is None else reuse
+        tb = self.syzygy if syzygy is None else syzygy
         board = board.copy()                        # keeps the move stack: repetitions need it
         if not any(True for _ in board.legal_moves):
             raise ValueError("position has no legal moves")
+        # Exact tablebase root: return immediately, without simulations or network calls.
+        # The tree is synthetic (root.n == 1, one child with n == 1); `root.q()` is the exact
+        # value, `pick()` returns the tablebase move and `summarize()` works as usual.
+        hit = self._tb_root(board, tb)
+        if hit is not None:
+            move, value = hit
+            root, child = Node(1.0), Node(1.0)
+            child.n, child.w = 1, -value
+            root.children = {move: child}
+            root.n, root.w = 1, value
+            self.stats["tb_hits"] += 1
+            self.stats["tb_root_hits"] += 1
+            if progress:
+                progress(root, 0)
+            return root
         # A retained tree is mutable state, so reuse-enabled searches on one instance are
         # serialised; reuse-disabled searches stay concurrent (separate trees).
         with (self._reuse_lock if reuse else contextlib.nullcontext()):
@@ -436,10 +489,10 @@ class MCTS:
             run = self._search_batched if batched else self._search_simple
             if batched:
                 done = run(root, board, sims, stop, progress, every, min_sims,
-                           early_stop=early_stop, batch_size=batch_size)
+                           early_stop=early_stop, batch_size=batch_size, tb=tb)
             else:
                 done = run(root, board, sims, stop, progress, every, min_sims,
-                           early_stop=early_stop)
+                           early_stop=early_stop, tb=tb)
             if progress:
                 progress(root, done)
             if reuse:
