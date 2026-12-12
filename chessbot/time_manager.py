@@ -19,7 +19,10 @@ def parse_go(tokens):
     i = 0
     while i < len(tokens):
         t = tokens[i]
-        if t in GO_KEYS and i + 1 < len(tokens):
+        if t == "infinite":
+            out["infinite"] = True
+            i += 1
+        elif t in GO_KEYS and i + 1 < len(tokens):
             try:
                 out[t] = float(tokens[i + 1]) * GO_KEYS[t]
             except ValueError:
@@ -74,6 +77,9 @@ def allocate(board, go, *, default_movetime=None, default_nodes=None, default_si
     if nodes is not None:                          # exact simulation count, no time limit
         return Budget(soft=None, hard=None, sims=max(1, nodes), min_sims=0,
                       early_stop=False, reason="nodes")
+    if go.get("infinite"):                         # run until the caller's stop() fires
+        return Budget(soft=None, hard=None, sims=None, min_sims=0,
+                      early_stop=False, reason="infinite")
 
     me, inc = ("wtime", "winc") if board.turn == chess.WHITE else ("btime", "binc")
     if me in go:

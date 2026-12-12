@@ -9,7 +9,8 @@ A chess engine built from scratch in PyTorch. A residual convolutional network, 
 millions of Lichess positions, predicts **which move to play** (policy) and **who is winning**
 (value). An AlphaZero-style PUCT Monte-Carlo Tree Search uses both outputs to look ahead.
 Includes a UCI engine, an evaluation framework with proper statistics, a pipeline for learning
-from Stockfish, optional 3-4-5 piece endgame tablebases, and an interactive analysis board.
+from Stockfish, optional 3-4-5 piece endgame tablebases, an interactive analysis board, and
+**Lapis Studio**, a local FastAPI/WebSocket web GUI.
 
 ![analysis board](docs/gui.png)
 
@@ -25,6 +26,7 @@ Stockfish's own `UCI_Elo` setting (see the note under the table).
 | Batched MCTS, 400 sims (~75 ms/move) | Stockfish Elo 1900, 50 ms/move | 200 | 90 / 52 / 58 | **58.0%** (+56 ± 42 Elo vs the 1900 setting) |
 | Batched MCTS, 0.3 s/move | Stockfish Elo 1900, 0.3 s/move (equal time) | 100 | 71 / 12 / 17 | **77.0%** |
 | DAgger round 03, 0.3 s/move | Stockfish Elo 2200, 0.3 s/move (equal time) | 100 | 53 / 25 / 22 | **65.5%** (`2311 ± 62` relative perf. Elo) |
+| DAgger round 03 + 5-piece Syzygy, 0.3 s/move | Stockfish Elo 2400, 0.3 s/move (equal time) | 100 | 40 / 38 / 22 | **59.0%** (`2463 ± 54` relative perf. Elo) |
 
 **Batched vs simple search** (same weights, 0.5 s per move each): 65 W / 9 D / 2 L in 76 games; the
 sequential test (SPRT, H0: +0 Elo, H1: +15 Elo) stopped early and accepted H1. The batched search
@@ -52,6 +54,12 @@ The cumulative round-03 checkpoint (`checkpoints/dagger_round_03_from_base.pt`) 
 `2311 ± 62` figure is a relative performance rating for this short-movetime setup, not an absolute
 rating.
 
+With the full 5-piece Syzygy set enabled, the same checkpoint scored **59.0%** against Stockfish
+`UCI_Elo 2400` over 100 games (**40 W / 38 D / 22 L**, `2463 ± 54` relative performance Elo) at
+`0.3 s/move` with batched MCTS (`--batch-size 16`). That run also served as the descriptor stress
+test: `SyzygyTablebase` opened the tables with `max_fds=512`, all 290 `.rtbw`/`.rtbz` files stayed
+resident, and 100 games completed with **0 crashes and 0 segfaults**.
+
 > **How to read these numbers.** Stockfish's `UCI_Elo` is calibrated for long time controls, so at
 > these short move times the figures are *relative* results, not an absolute rating, and they are
 > only comparable within the same setup. Early-stopped tests (the SPRT) overstate the size of a gap
@@ -66,6 +74,7 @@ flowchart LR
     C --> D[MCTS / PUCT]
     D --> E[UCI server]
     D --> F[Analysis GUI]
+    D --> H[Lapis Studio Web GUI]
     D -->|bot plays games| G[Stockfish labels positions]
     G -->|sf_label| B
 ```
@@ -207,7 +216,50 @@ faster than the default `simple`; the analysis board and `play.py` also keep the
 between moves unless you pass `--no-reuse`. `--fp16`/`--no-fp16` select the inference precision
 (default: on for CUDA, off elsewhere); `bench_search.py --dtype fp32,fp16` measures the difference.
 
-### Endgame tablebases (optional)
+### 4. Web GUI (Lapis Studio)
+A local browser interface that looks and feels like Lichess, with no Node build step:
+```bash
+uv run python -m chessbot.gui_server                       # http://127.0.0.1:8000
+uv run python -m chessbot.gui_server --port 8000 --open-browser
+uv run python -m chessbot.gui_server --ckpt checkpoints/best.pt --device cuda \
+    --search batched --batch-size 16 --syzygy-path assets/syzygy
+```
+The server keeps **one** `chessbot.uci_server` subprocess alive, so the network and the 5-piece
+tables load once and stay warm across games. The browser talks JSON over `/ws`; the backend
+validates moves with `python-chess`, tracks repetition / 50-move state, and forwards only
+`position`/`go`/`setoption`/`stop` over UCI.
+
+What is in the UI:
+- **Branding:** the lapis-block engine icon (`docs/Icon.png`, served as `static/icon.png`) sits in the
+  top bar and is used as the browser favicon / Apple touch icon.
+- **Layout:** a 40 px utility bar (hot-swappable checkpoint, connection dot, FEN/PGN import, flip,
+  sound, `?` shortcuts), a board stage with a flush 22 px evaluation bar and 28 px player rows
+  (captured-material diff and digital clock), and a 400 px tabbed dock: **Play**, **Engine &
+  Search**, **Board / FEN**.
+- **Board:** Chessground drag/click moves, legal destination dots, last-move and check highlights,
+  promotion chooser, board flip, Web Audio move/capture/check/castle/end sounds, coordinates and
+  PV-arrow toggles.
+- **Live engine strip:** always visible above the tabs — evaluation (`+1.4`, `M3`, `TB Win` /
+  `TB Draw`), depth, nodes, sims/s, TB hits, a clickable multi-move PV, and the **Infinite
+  analysis** switch (`Space`).
+- **Play:** Human vs Lapis, Lapis vs Lapis self-play, and a free Analysis board; a two-column move
+  table with opening names, active-ply highlight, and the `|< < > >|` transport bar (flip,
+  analyze, resign, copy PGN).
+- **Engine & Search:** unrestricted budgets — `go nodes` (1–50 000), `go movetime` (0.05–30 s),
+  clock base + increment, and `go infinite` with **Move now**; runtime `setoption` for checkpoint,
+  search mode, batch size, cpuct and tree reuse; Syzygy and overlay toggles.
+- **Board / FEN:** arbitrary FEN plus presets (start, KQ vs K, Lucena, Philidor, tactical
+  middlegame), PGN import for stepping through a game, and the game-mode selector.
+- **Backend:** `/health` returns `{"status":"ok"}`, `/favicon.ico` serves the lapis-block icon
+  (`static/icon.png`, falling back to 204 if it is missing) and `/favicon.svg` keeps the inline
+  vector mark. Checkpoints hot-swap without restarting the server, and
+  `--async-search` lets `go infinite` / `stop` work while the engine thinks.
+
+Chessground and chess.js load as ES modules from jsDelivr; `static/style.css` carries the local
+flat Lichess-style theme and a Unicode piece fallback if the piece sheet cannot be fetched. The GUI
+needs `fastapi` and `uvicorn[standard]`, which are already in `pyproject.toml`.
+
+### 5. Endgame tablebases (optional)
 ```bash
 # 3-4-5 piece Syzygy WDL + DTZ tables, ~984 MB (assets/syzygy/ is git-ignored)
 uv run python scripts/download_syzygy.py --out assets/syzygy --pieces 3,4,5
@@ -225,7 +277,12 @@ A UCI GUI can set the same path at runtime with
 `go nodes N` normally means exactly N simulations, but an exact tablebase root is returned
 immediately with `tbhits 1` and `nodes 0` (there is nothing left to search).
 
-### 4. Improve with Stockfish-labelled data
+`SyzygyTablebase` opens the set with `max_fds=512`. The complete 3-4-5 piece set is 145 material
+classes (290 `.rtbw` + `.rtbz` files); keeping all descriptors resident avoids the mmap/munmap
+churn (and the descriptor-limit errors) caused by reopening the same tables on every probe. No
+caller needs to pass the argument — it is the default for the UCI server, eval, DAgger and the GUI.
+
+### 6. Improve with Stockfish-labelled data
 ```bash
 uv run python -m chessbot.sf_label --engine "$SF" --ckpt checkpoints/best.pt \
     --out data/sf1 --games 1000
@@ -235,7 +292,7 @@ uv run python -m chessbot.train --data data/processed data/sf1 \
 Compare the result with the previous checkpoint using the head-to-head evaluation below rather
 than validation loss, because the validation mix changes when you add data.
 
-### 5. DAgger rounds (collect -> label -> train)
+### 7. DAgger rounds (collect -> label -> train)
 `chessbot.dagger` runs one Dataset-Aggregation round at a time. Every round is immutable: the
 harvest (`data/dagger/harvest/round_NN.jsonl`) and the Stockfish-labelled shard
 (`data/dagger/round_NN/`, same format as `data/processed`) are written once and never
@@ -262,6 +319,12 @@ to ±1.
 ```bash
 uv run python -m chessbot.uci_server --ckpt checkpoints/best.pt --search batched --sims 800
 ```
+`--progress` streams throttled `info` lines while a search runs (Lapis Studio uses it for live
+telemetry); it is off by default, so evaluation harnesses still receive one final report. At
+startup the engine also runs one dummy inference so the first search does not spend its whole
+budget on lazy CUDA/cuDNN initialisation. `--async-search` runs `go` on a worker thread so
+`stop`, `isready` and `quit` are processed while the engine thinks (required for `go infinite`;
+Lapis Studio enables it).
 
 ## Evaluation harness
 
@@ -342,12 +405,17 @@ chessbot/
 │   ├── random_engine.py  trivial UCI engine for testing the harness
 │   ├── play.py           terminal play / quick match vs Stockfish
 │   ├── gui.py            simple play viewer
-│   └── gui2.py           analysis board
+│   ├── gui2.py           analysis board
+│   ├── gui_server.py     Lapis Studio: FastAPI + WebSocket backend
+│   └── static/           Lapis Studio frontend (index.html, style.css, app.js)
 ├── assets/               piece images, opening book, optional syzygy tables
 ├── scripts/
 │   └── download_syzygy.py 3-4-5 piece Syzygy downloader (Lichess mirror)
 ├── tests/
-│   └── test_syzygy.py    pytest: selection rules, MCTS/UCI wiring, real tables
+│   ├── test_syzygy.py    selection rules, MCTS/UCI wiring, real tables
+│   ├── test_gui_server.py telemetry parsing, game/clock state, go commands
+│   ├── test_uci_telemetry.py PV walker, warmup, `go infinite`, `setoption`
+│   └── test_eval_cleanup.py best-effort engine shutdown
 ├── sanity_check.py       encoding tests (run after ANY encoding change)
 ├── test_eval.py          regression tests for the evaluation harness
 ├── test_search.py        regression tests for the search
@@ -364,14 +432,18 @@ uv run python sanity_check.py    # encoding round-trip + mirror symmetry
 uv run python test_eval.py       # SPRT / confidence interval / UCI limits / book pairing
 uv run python test_search.py     # search, virtual loss, cache, reuse, time management, threads
 uv run python test_dagger.py     # DAgger collect/label/train contracts
-uv run pytest                    # Syzygy tests (real-table tests skip without tables)
+uv run pytest                    # Syzygy + GUI + UCI telemetry + eval-cleanup (53 checks)
 uv run python bench_search.py --ckpt checkpoints/best.pt   # sims/s on your GPU (needs a checkpoint)
 ```
 `test_eval.py` needs no GPU, checkpoint or Stockfish. It exists because an earlier version of the
 harness had statistical bugs (for example, an SPRT that treated a single draw as proof of
 improvement); the tests keep them from coming back. `tests/test_syzygy.py` uses synthetic probes
 for every selection rule and auto-skips the real-table cases unless `SYZYGY_PATH` or
-`assets/syzygy` contains tables.
+`assets/syzygy` contains tables. `tests/test_gui_server.py` needs no server or checkpoint: it
+tests UCI `info` parsing, the authoritative game/clock state, outcome reasons, tablebase
+availability and `go` command construction. `tests/test_uci_telemetry.py` checks the PV walker and
+the startup warmup without loading a checkpoint. `tests/test_eval_cleanup.py` proves a crashed
+engine cannot mask the original error during shutdown.
 
 ## Limitations
 

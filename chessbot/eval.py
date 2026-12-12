@@ -27,6 +27,7 @@ Examples
       --opponent "python -m chessbot.random_engine" --games 6 --book assets/book.pgn --mode time
 """
 import argparse
+import contextlib
 import math
 import random
 import re
@@ -180,17 +181,42 @@ def _popen(cmd, timeout):
     return chess.engine.SimpleEngine.popen_uci(cmd, timeout=timeout)
 
 
+def _quit_engine(engine) -> None:
+    """Best-effort shutdown of a UCI engine.
+
+    If the engine crashed, or the user hit Ctrl+C mid-search, ``quit()`` can raise
+    ``EngineTerminatedError``.  Never let that secondary failure hide the original error:
+    suppress it and fall back to killing/closing the underlying transport.
+    """
+    if engine is None:
+        return
+    with contextlib.suppress(Exception):
+        engine.quit()
+    transport = getattr(engine, "transport", None)
+    if transport is not None:
+        with contextlib.suppress(Exception):
+            transport.kill()
+        with contextlib.suppress(Exception):
+            transport.close()
+    with contextlib.suppress(Exception):
+        engine.close()
+
+
 def _sf_engine(args, elo):
     eng = _popen(_split_cmd(args.opponent), args.startup_timeout)
-    cfg = {}
-    if "Threads" in eng.options: cfg["Threads"] = 1
-    if "Hash" in eng.options: cfg["Hash"] = 16
-    if elo is not None and "UCI_Elo" in eng.options:
-        cfg.update({"UCI_LimitStrength": True, "UCI_Elo": elo})
-    elif elo is None and "Skill Level" in eng.options:
-        cfg["Skill Level"] = args.skill
-    if cfg:
-        eng.configure(cfg)
+    try:
+        cfg = {}
+        if "Threads" in eng.options: cfg["Threads"] = 1
+        if "Hash" in eng.options: cfg["Hash"] = 16
+        if elo is not None and "UCI_Elo" in eng.options:
+            cfg.update({"UCI_LimitStrength": True, "UCI_Elo": elo})
+        elif elo is None and "Skill Level" in eng.options:
+            cfg["Skill Level"] = args.skill
+        if cfg:
+            eng.configure(cfg)
+    except Exception:
+        _quit_engine(eng)
+        raise
     return eng
 
 
@@ -218,27 +244,29 @@ def run_python(args, elo=None):
         args.bot_ckpt, args.sims, args.cpuct, args.device, args.search, args.batch_size,
         reuse_bot, fp16_bot, tb),
         args.startup_timeout)
-    if args.opp_ckpt:
-        opp = _popen(bot_uci_cmd(args.opp_ckpt, args.sims2, args.cpuct, args.device,
-                                 args.search2 or args.search, args.batch_size, reuse_opp,
-                                 fp16_opp, tb),
-                     args.startup_timeout)
-        opp_who = "opp_bot"
-    else:
-        opp, opp_who = _sf_engine(args, elo), "sf"
-    book = load_openings_pgn(args.book, args.book_depth, args.seed) if args.book else [chess.Board().fen()]
-    if args.book:
-        print(f"book: {len(book)} unique openings x 2 colours "
-              f"(needs >= {math.ceil(args.games / 2)} for no repeats)")
-
-    w = d = l = capped = 0
-    bot_nps, bot_ms = [], []
-    clock_mode = args.mode == "clock"
-    if clock_mode:
-        base, inc = parse_tc(args.tc)
-        clocks = {chess.WHITE: base, chess.BLACK: base}
-        incs = {chess.WHITE: inc, chess.BLACK: inc}
+    opp = None
     try:
+        if args.opp_ckpt:
+            opp = _popen(bot_uci_cmd(args.opp_ckpt, args.sims2, args.cpuct, args.device,
+                                     args.search2 or args.search, args.batch_size, reuse_opp,
+                                     fp16_opp, tb),
+                         args.startup_timeout)
+            opp_who = "opp_bot"
+        else:
+            opp, opp_who = _sf_engine(args, elo), "sf"
+        book = (load_openings_pgn(args.book, args.book_depth, args.seed)
+                if args.book else [chess.Board().fen()])
+        if args.book:
+            print(f"book: {len(book)} unique openings x 2 colours "
+                  f"(needs >= {math.ceil(args.games / 2)} for no repeats)")
+
+        w = d = l = capped = 0
+        bot_nps, bot_ms = [], []
+        clock_mode = args.mode == "clock"
+        if clock_mode:
+            base, inc = parse_tc(args.tc)
+            clocks = {chess.WHITE: base, chess.BLACK: base}
+            incs = {chess.WHITE: inc, chess.BLACK: inc}
         for g in range(args.games):
             board = chess.Board(book_for_game(book, g))
             bot_side = chess.WHITE if g % 2 == 0 else chess.BLACK
@@ -283,7 +311,9 @@ def run_python(args, elo=None):
                           f"{'-> new is better' if st.decision == 'H1' else '-> not better'}")
                     break
     finally:
-        bot.quit(); opp.quit()
+        # Ctrl+C or a crashed engine must not turn cleanup into a second exception.
+        _quit_engine(bot)
+        _quit_engine(opp)
     if capped:
         print(f"note: {capped} game(s) hit --max-plies and were counted as draws")
     if bot_ms:

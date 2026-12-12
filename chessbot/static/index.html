@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Lapis Studio</title>
+  <link rel="icon" href="/static/icon.png" type="image/png">
+  <link rel="apple-touch-icon" href="/static/icon-180.png">
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/chessground@9.1.1/assets/chessground.base.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/chessground@9.1.1/assets/chessground.brown.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/chessground@9.1.1/assets/chessground.cburnett.css"
+        onerror="document.documentElement.classList.add('no-piece-cdn')">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app">
+
+  <!-- ------------------------------------------------------------ topbar ---- -->
+  <header class="topbar">
+    <div class="brand">
+      <img class="brand-icon" src="/static/icon.png" alt="" width="22" height="22">
+      <span class="wordmark">Lapis</span>
+      <span class="brand-sub">Studio</span>
+    </div>
+
+    <div class="topbar-mid">
+      <label class="ckpt-pick" title="Hot-swap the network checkpoint">
+        <span class="ckpt-label">checkpoint</span>
+        <select id="topCkpt"></select>
+      </label>
+      <button id="topReload" class="tbtn tbtn-icon" title="Reload this checkpoint">↻</button>
+    </div>
+
+    <div class="topbar-right">
+      <span id="connDot" class="conn" title="Engine connection">
+        <i></i><span id="connText">connecting</span>
+      </span>
+      <button id="importBtn" class="tbtn" title="Import FEN or PGN">Import</button>
+      <button id="flipBtn" class="tbtn" title="Flip board (F)">Flip</button>
+      <button id="soundBtn" class="tbtn on" title="Toggle sound (M)">Sound</button>
+      <button id="helpBtn" class="tbtn tbtn-icon" title="Keyboard shortcuts (?)">?</button>
+    </div>
+  </header>
+
+  <!-- -------------------------------------------------------------- stage ---- -->
+  <main class="stage">
+    <section class="board-area">
+      <div class="board-stack">
+        <div class="eval-bar" id="evalBar" title="Evaluation (white perspective)">
+          <div class="eval-white" id="evalWhite"></div>
+          <div class="eval-tick eval-tick-mid"></div>
+          <span class="eval-score" id="evalScore">0.0</span>
+        </div>
+
+        <div class="board-column">
+          <div class="player-row" id="topPlayer">
+            <span class="side-dot" id="topDot"></span>
+            <span class="player-name" id="topName">Lapis</span>
+            <span class="player-material" id="topMaterial"></span>
+            <span class="player-spacer"></span>
+            <span class="player-clock hidden" id="topClock">3:00.0</span>
+          </div>
+
+          <div class="board-wrap">
+            <div id="board" class="board"></div>
+
+            <div id="promo" class="promo hidden" role="dialog" aria-label="Choose promotion">
+              <div class="promo-card">
+                <span class="promo-title">Promote to</span>
+                <div class="promo-buttons">
+                  <button data-piece="q" title="Queen">♕</button>
+                  <button data-piece="r" title="Rook">♖</button>
+                  <button data-piece="b" title="Bishop">♗</button>
+                  <button data-piece="n" title="Knight">♘</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="gameOver" class="overlay hidden">
+              <div class="overlay-card">
+                <span class="overline">game over</span>
+                <h2 id="overTitle">Draw</h2>
+                <p id="overReason">by agreement</p>
+                <button id="overNewGame" class="btn btn-green">New game</button>
+              </div>
+            </div>
+
+            <div id="boardBusy" class="busy hidden"><span class="spinner"></span>thinking</div>
+          </div>
+
+          <div class="player-row" id="bottomPlayer">
+            <span class="side-dot" id="bottomDot"></span>
+            <span class="player-name" id="bottomName">You</span>
+            <span class="player-material" id="bottomMaterial"></span>
+            <span class="player-spacer"></span>
+            <span class="player-clock hidden" id="bottomClock">3:00.0</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="stage-foot">
+        <span id="turnText" class="turn-text">white to move</span>
+        <span id="modeText" class="mode-text">human vs Lapis</span>
+        <span class="foot-spacer"></span>
+        <button id="liveBtn" class="btn btn-ghost small hidden" title="Return to the live position">Live ●</button>
+        <span id="moveCount" class="move-count">0 plies</span>
+      </div>
+    </section>
+
+    <!-- ------------------------------------------------------------- dock ---- -->
+    <aside class="dock">
+      <nav class="dock-tabs" id="dockTabs">
+        <button class="tab active" data-tab="play">Play</button>
+        <button class="tab" data-tab="engine">Engine &amp; Search</button>
+        <button class="tab" data-tab="board">Board / FEN</button>
+      </nav>
+
+      <!-- persistent live engine strip -->
+      <section class="engine-strip" aria-label="Live engine">
+        <div class="strip-top">
+          <span class="strip-eval" id="mEval">0.0</span>
+          <span id="tbBadge" class="tb-badge hidden">Syzygy</span>
+          <span class="strip-spacer"></span>
+          <label class="switch switch-inline" title="Infinite analysis (Space)">
+            <input type="checkbox" id="infiniteToggle">
+            <span class="track"><span class="thumb"></span></span>
+            <span class="switch-text">Infinite</span>
+          </label>
+          <button id="moveNowBtn" class="btn btn-ghost tiny hidden" title="Stop and play the best move">Move now</button>
+        </div>
+        <div class="strip-metrics">
+          <span>depth <b id="mDepth">—</b></span>
+          <span>nodes <b id="mNodes">—</b></span>
+          <span>sims/s <b id="mNps">—</b></span>
+          <span>tb <b id="mTbhits">0</b></span>
+        </div>
+        <div class="strip-pv" id="pvLine">waiting for a search…</div>
+      </section>
+
+      <div class="dock-body">
+
+        <!-- ============================================================ play -->
+        <section class="panel" data-panel="play">
+          <div class="group">
+            <div class="group-head">
+              <h3>New game</h3>
+              <span class="hint" id="budgetHint">0.3 s / move</span>
+            </div>
+
+            <div class="seg" id="gameModeSeg" role="group" aria-label="Game mode">
+              <button data-game-mode="hve" class="active">Human vs Lapis</button>
+              <button data-game-mode="eve">Lapis vs Lapis</button>
+              <button data-game-mode="analysis">Analysis</button>
+            </div>
+
+            <div class="row" id="colorRow">
+              <span class="row-label">You play</span>
+              <div class="seg seg-small" id="colorSeg">
+                <button data-color="white" class="active">White</button>
+                <button data-color="random">Random</button>
+                <button data-color="black">Black</button>
+              </div>
+            </div>
+
+            <div class="row">
+              <span class="row-label">Tablebases</span>
+              <label class="switch switch-inline">
+                <input type="checkbox" id="syzygyToggle">
+                <span class="track"><span class="thumb"></span></span>
+                <span class="switch-text" id="tbStatus">checking…</span>
+              </label>
+            </div>
+
+            <button id="startGameBtn" class="btn btn-green btn-wide">Start new game</button>
+          </div>
+
+          <div class="group group-grow">
+            <div class="group-head">
+              <h3>Moves</h3>
+              <span class="opening" id="openingName">Starting position</span>
+            </div>
+            <div class="movetable" id="moveList" role="grid" aria-label="Move list">
+              <div class="empty">No moves yet.</div>
+            </div>
+            <div class="transport">
+              <button id="navStart" class="tbtn tbtn-icon" title="First move (Home)">|&lt;</button>
+              <button id="navPrev" class="tbtn tbtn-icon" title="Previous (←)">&lt;</button>
+              <button id="navNext" class="tbtn tbtn-icon" title="Next (→)">&gt;</button>
+              <button id="navEnd" class="tbtn tbtn-icon" title="Live position (End)">&gt;|</button>
+              <button id="playFlipBtn" class="tbtn" title="Flip board (F)">Flip</button>
+              <button id="analyzeBtn" class="tbtn" title="Analyse the displayed position">Analyze</button>
+              <button id="resignBtn" class="tbtn" title="Resign the game">Resign</button>
+              <button id="copyBtn" class="tbtn" title="Copy PGN">Copy PGN</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- ========================================================== engine -->
+        <section class="panel hidden" data-panel="engine">
+          <div class="group">
+            <div class="group-head"><h3>Search budget</h3></div>
+            <div class="seg seg-budget" id="budgetSeg" role="group" aria-label="Search budget mode">
+              <button data-budget-mode="time">Move time</button>
+              <button data-budget-mode="sims">Simulations</button>
+              <button data-budget-mode="clock">Clock</button>
+              <button data-budget-mode="infinite">Infinite</button>
+            </div>
+
+            <div class="budget-body" data-budget="time">
+              <div class="row">
+                <span class="row-label">Seconds</span>
+                <input type="number" id="timeInput" class="num" min="0.05" max="30" step="0.05" value="0.3">
+                <input type="range" id="timeRange" class="range" min="0" max="1000" step="1" value="450">
+              </div>
+              <div class="chips" id="timeChips">
+                <button data-time="0.1">0.1 s</button>
+                <button data-time="0.3">0.3 s</button>
+                <button data-time="1">1.0 s</button>
+                <button data-time="3">3.0 s</button>
+              </div>
+            </div>
+
+            <div class="budget-body hidden" data-budget="sims">
+              <div class="row">
+                <span class="row-label">Simulations</span>
+                <input type="number" id="simsInput" class="num" min="1" max="50000" step="1" value="200">
+                <input type="range" id="simsRange" class="range" min="0" max="1000" step="1" value="450">
+              </div>
+              <div class="chips" id="simsChips">
+                <button data-sims="50">50</button>
+                <button data-sims="200">200</button>
+                <button data-sims="800">800</button>
+                <button data-sims="2500">2 500</button>
+                <button data-sims="10000">10 000</button>
+              </div>
+            </div>
+
+            <div class="budget-body hidden" data-budget="clock">
+              <div class="row">
+                <span class="row-label">Minutes</span>
+                <input type="number" id="clockMin" class="num" min="0.5" max="60" step="0.5" value="3">
+                <span class="row-label">Increment</span>
+                <input type="number" id="clockInc" class="num" min="0" max="30" step="1" value="2">
+                <span class="unit">s</span>
+              </div>
+              <div class="chips" id="clockChips">
+                <button data-clock="1+0">1+0</button>
+                <button data-clock="3+2">3+2</button>
+                <button data-clock="5+3">5+3</button>
+                <button data-clock="10+0">10+0</button>
+              </div>
+            </div>
+
+            <div class="budget-body hidden" data-budget="infinite">
+              <p class="note">The engine searches until you press <b>Move now</b> (or <kbd>Space</kbd>
+                in a game). Best used on the analysis board.</p>
+              <button id="moveNowBtn2" class="btn btn-ghost btn-wide">Move now</button>
+            </div>
+          </div>
+
+          <div class="group">
+            <div class="group-head"><h3>MCTS &amp; model</h3></div>
+
+            <div class="row">
+              <span class="row-label">Checkpoint</span>
+              <select id="ckptSelect" class="select"></select>
+            </div>
+
+            <div class="row">
+              <span class="row-label">Search mode</span>
+              <select id="searchModeSelect" class="select">
+                <option value="batched">batched</option>
+                <option value="simple">simple</option>
+              </select>
+            </div>
+
+            <div class="row">
+              <span class="row-label">Batch size</span>
+              <input type="number" id="batchInput" class="num" min="1" max="256" step="1" value="16">
+              <input type="range" id="batchRange" class="range" min="1" max="256" step="1" value="16">
+            </div>
+
+            <div class="row">
+              <span class="row-label">Cpuct</span>
+              <input type="number" id="cpuctInput" class="num num-wide" min="0.1" max="5" step="0.05" value="1.5">
+              <span class="unit">exploration</span>
+            </div>
+
+            <div class="row">
+              <span class="row-label">Tree reuse</span>
+              <label class="switch switch-inline">
+                <input type="checkbox" id="treeReuseToggle" checked>
+                <span class="track"><span class="thumb"></span></span>
+                <span class="switch-text">keep the subtree between moves</span>
+              </label>
+            </div>
+
+            <p class="note" id="engineSummary">—</p>
+          </div>
+
+          <div class="group">
+            <div class="group-head"><h3>Board overlays</h3></div>
+            <label class="check-row"><input type="checkbox" id="overlayArrow" checked> Best-move arrow</label>
+            <label class="check-row"><input type="checkbox" id="overlayCoords" checked> Coordinates</label>
+            <label class="check-row"><input type="checkbox" id="overlayMaterial" checked> Captured material diff</label>
+          </div>
+        </section>
+
+        <!-- =========================================================== board -->
+        <section class="panel hidden" data-panel="board">
+          <div class="group">
+            <div class="group-head"><h3>Load FEN</h3></div>
+            <textarea id="fenInput" class="textarea" rows="3" spellcheck="false"
+                      placeholder="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"></textarea>
+            <div class="chips" id="fenPresets">
+              <button data-fen="start">Starting position</button>
+              <button data-fen="kqvk">KQ vs K</button>
+              <button data-fen="lucena">Lucena</button>
+              <button data-fen="philidor">Philidor</button>
+              <button data-fen="tactical">Tactical middlegame</button>
+            </div>
+            <button id="loadFenBtn" class="btn btn-green btn-wide">Load position</button>
+          </div>
+
+          <div class="group">
+            <div class="group-head"><h3>Load PGN</h3></div>
+            <textarea id="pgnInput" class="textarea" rows="6" spellcheck="false"
+                      placeholder="Paste a PGN game to step through…"></textarea>
+            <button id="loadPgnBtn" class="btn btn-green btn-wide">Load PGN</button>
+          </div>
+
+          <div class="group">
+            <div class="group-head"><h3>Board</h3></div>
+            <div class="row">
+              <span class="row-label">Play mode</span>
+              <div class="seg seg-small" id="boardModeSeg">
+                <button data-game-mode="hve" class="active">vs Lapis</button>
+                <button data-game-mode="eve">Self-play</button>
+                <button data-game-mode="analysis">Analysis</button>
+              </div>
+            </div>
+            <button id="boardStartBtn" class="btn btn-green btn-wide">Start from this position</button>
+            <div class="chips">
+              <button id="boardFlipBtn">Flip board</button>
+              <button id="boardResetBtn">Starting position</button>
+            </div>
+            <p class="note">Analysis mode lets you move both sides. Lapis evaluates every
+              position as you go.</p>
+          </div>
+        </section>
+      </div>
+    </aside>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+</div>
+
+<!-- ------------------------------------------------------------ shortcuts ---- -->
+<div id="helpModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>Keyboard shortcuts</h2>
+      <button id="closeHelp" class="tbtn tbtn-icon" title="Close">×</button>
+    </div>
+    <dl class="keys">
+      <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Previous / next move</dd>
+      <dt><kbd>Home</kbd> <kbd>End</kbd></dt><dd>First move / live position</dd>
+      <dt><kbd>F</kbd></dt><dd>Flip the board</dd>
+      <dt><kbd>Space</kbd></dt><dd>Toggle infinite analysis</dd>
+      <dt><kbd>M</kbd></dt><dd>Mute or unmute sounds</dd>
+      <dt><kbd>?</kbd></dt><dd>Show this dialog</dd>
+      <dt><kbd>Esc</kbd></dt><dd>Close dialogs</dd>
+    </dl>
+    <p class="note">Lapis Studio drives one persistent UCI engine subprocess; every
+      control maps to a real `go` or `setoption` command.</p>
+  </div>
+</div>
+
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

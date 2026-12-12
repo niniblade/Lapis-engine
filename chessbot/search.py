@@ -326,6 +326,11 @@ class MCTS:
         with self._lock:
             self._tree_root, self._tree_anchor = None, None
 
+    def clear_cache(self):
+        """Drop the transposition cache (used when the weights change)."""
+        with self._lock:
+            self.cache.clear()
+
     def _retain(self, board, root):
         """Remember `root` (and the history it belongs to) for the next search."""
         anchor = (board.root().fen(), tuple(m.uci() for m in board.move_stack))

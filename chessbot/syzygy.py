@@ -198,6 +198,10 @@ class SyzygyTablebase:
     `paths` may be a directory, a `os.pathsep`-separated string, or a list.  With
     `None` the usual defaults apply (`SYZYGY_PATH`, then `assets/syzygy`).  A bad
     path never raises: the object is disabled and `reason` explains why.
+
+    `max_fds=512` keeps the full 3-4-5 piece set resident: 145 material classes are
+    290 `.rtbw`/`.rtbz` files, so every table can stay open together instead of being
+    mmap'ed/unmapped on each probe (which caused descriptor churn and rare crashes).
     """
 
     def __init__(self, paths=None, *, max_fds: int = 512):
