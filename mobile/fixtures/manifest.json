@@ -1,0 +1,131 @@
+{
+  "checkpoint": "checkpoints/dagger_round_03_from_base.pt",
+  "checkpoint_sha256": "39572e394798708a18181c6f5cdec8acaac3dd81f443575e6a7c5b7ce283509d",
+  "created": "2026-12-13T11:56:24Z",
+  "executorch_version": "1.5.1",
+  "fixture": {
+    "bucket_counts": {
+      "canonical": 10,
+      "castling": 15,
+      "en_passant": 12,
+      "middlegame": 15,
+      "mirror": 10,
+      "promotion": 15,
+      "syzygy": 15,
+      "terminal": 8
+    },
+    "bytes": 2282392,
+    "layout": [
+      "x_u8",
+      "x_f32",
+      "logits",
+      "values",
+      "metadata_json"
+    ],
+    "magic": "LAPISPA1",
+    "mirror_twins": 10,
+    "n": 100,
+    "path": "mobile/fixtures/parity_100.bin",
+    "sha256": "63e4005811a1b8cb75d70795ad579ddacb276d9738a312bfae43301a6ea0e864"
+  },
+  "graph": {
+    "delegated_nodes": 2,
+    "delegation": {
+      "executorch_call_delegate": 2
+    },
+    "dynamic_batch_cap": 15,
+    "effective_batch_max": 15,
+    "fp32_call_nodes": 73,
+    "fp32_op_histogram": {
+      "aten.add.Tensor": 8,
+      "aten.batch_norm.default": 19,
+      "aten.conv2d.default": 19,
+      "aten.flatten.using_ints": 2,
+      "aten.linear.default": 3,
+      "aten.relu.default": 20,
+      "aten.squeeze.dim": 1,
+      "aten.tanh.default": 1
+    },
+    "lowered_op_histogram": {
+      "<EdgeOpOverload: aten.squeeze_copy.dims>: schema = aten::squeeze_copy.dims(Tensor self, int[] dim) -> Tensor": 1,
+      "<EdgeOpOverload: aten.view_copy.default>: schema = aten::view_copy(Tensor self, SymInt[] size) -> Tensor": 2,
+      "<built-in function getitem>": 4,
+      "aten.sym_size.int": 1,
+      "executorch_call_delegate": 2
+    },
+    "requested_batch_max": 16
+  },
+  "model_params": 10983315,
+  "pte": {
+    "backend": "xnnpack",
+    "batch_max": 15,
+    "batch_min": 1,
+    "bytes": 43945732,
+    "path": "mobile/fixtures/lapis_fp32.pte",
+    "requested_batch_max": 16,
+    "sha256": "5c791777efa8e7718c7ac4ba988df2e01b0b661aa1e1290b9cf90b9f044c011e"
+  },
+  "schema": "lapis-mobile-fixtures-v1",
+  "thresholds": {
+    "batch_vs_batch": 0.0002,
+    "logits_batch1": 0.0001,
+    "value_batch1": 0.0001
+  },
+  "torch_version": "2.15.0+cu132",
+  "verification": {
+    "all_positions_max_abs_logits_diff": 5.340576171875e-05,
+    "all_positions_max_abs_value_diff": 1.043081283569336e-06,
+    "argmax_agreement": 100,
+    "batch_vs_batch": [
+      {
+        "batch": 2,
+        "max_abs_logits_delta": 0.0,
+        "max_abs_value_delta": 0.0
+      },
+      {
+        "batch": 3,
+        "max_abs_logits_delta": 0.0,
+        "max_abs_value_delta": 0.0
+      },
+      {
+        "batch": 8,
+        "max_abs_logits_delta": 0.0,
+        "max_abs_value_delta": 0.0
+      },
+      {
+        "batch": 15,
+        "max_abs_logits_delta": 0.0,
+        "max_abs_value_delta": 0.0
+      }
+    ],
+    "batches": [
+      {
+        "batch": 1,
+        "max_abs_logits_diff": 3.814697265625e-05,
+        "max_abs_value_diff": 1.7881393432617188e-07
+      },
+      {
+        "batch": 2,
+        "max_abs_logits_diff": 3.814697265625e-05,
+        "max_abs_value_diff": 1.7881393432617188e-07
+      },
+      {
+        "batch": 3,
+        "max_abs_logits_diff": 4.1961669921875e-05,
+        "max_abs_value_diff": 3.8743019104003906e-07
+      },
+      {
+        "batch": 8,
+        "max_abs_logits_diff": 4.1961669921875e-05,
+        "max_abs_value_diff": 4.023313522338867e-07
+      },
+      {
+        "batch": 15,
+        "max_abs_logits_diff": 5.340576171875e-05,
+        "max_abs_value_diff": 1.043081283569336e-06
+      }
+    ],
+    "executorch_version": "1.5.1",
+    "positions": 100
+  }
+}

@@ -1,0 +1,18 @@
+[project]
+name = "lapis-mobile-tools"
+version = "0.1.0"
+description = "Pinned Python toolchain for the Lapis Mobile export + fixture pipeline"
+requires-python = "==3.12.*"
+dependencies = [
+    # ExecuTorch 1.5.1 wheel (built against torch 2.15.x on this toolchain).
+    # Keep in sync with scripts/export_mobile.py + the root .venv; never edit
+    # the frozen root pyproject.toml.
+    "torch==2.15.0",
+    "executorch==1.5.1",
+    "chess>=1.11.2",
+    "numpy>=2.5.5",
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

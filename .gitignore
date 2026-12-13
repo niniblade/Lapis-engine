@@ -16,4 +16,6 @@ old_v1/
 assets/syzygy/
 *.rtbw
 *.rtbz
+*.pte
 AGENTS.md
+mobile/PLAN.md
