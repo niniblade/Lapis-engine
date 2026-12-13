@@ -1,4 +1,3 @@
-
 # Lapis engine: a chess engine with a CNN and Monte-Carlo Tree Search
 
 <p align="center">
@@ -9,8 +8,9 @@ A chess engine built from scratch in PyTorch. A residual convolutional network, 
 millions of Lichess positions, predicts **which move to play** (policy) and **who is winning**
 (value). An AlphaZero-style PUCT Monte-Carlo Tree Search uses both outputs to look ahead.
 Includes a UCI engine, an evaluation framework with proper statistics, a pipeline for learning
-from Stockfish, optional 3-4-5 piece endgame tablebases, an interactive analysis board, and
-**Lapis Studio**, a local FastAPI/WebSocket web GUI.
+from Stockfish, optional 3-4-5 piece endgame tablebases, an interactive analysis board,
+**Lapis Studio** (a local FastAPI/WebSocket web GUI), and a native **Android app** powered by
+C++20 MCTS and ExecuTorch XNNPACK.
 
 ![analysis board](docs/gui.png)
 
@@ -75,6 +75,7 @@ flowchart LR
     D --> E[UCI server]
     D --> F[Analysis GUI]
     D --> H[Lapis Studio Web GUI]
+    C -->|ExecuTorch XNNPACK| I[Android C++20 MCTS App]
     D -->|bot plays games| G[Stockfish labels positions]
     G -->|sf_label| B
 ```
@@ -259,7 +260,38 @@ Chessground and chess.js load as ES modules from jsDelivr; `static/style.css` ca
 flat Lichess-style theme and a Unicode piece fallback if the piece sheet cannot be fetched. The GUI
 needs `fastapi` and `uvicorn[standard]`, which are already in `pyproject.toml`.
 
-### 5. Endgame tablebases (optional)
+### 5. Android App (ExecuTorch XNNPACK + C++20 MCTS)
+A self-contained, offline Android port (`mobile/android`, package `com.lapis.chess`) featuring a
+native C++20 search engine (`mobile/lapis-core`) paired with an ExecuTorch XNNPACK `.pte` neural
+network evaluator (`batch_size` 1–15) and a Jetpack Compose UI:
+
+- **Prebuilt APK:** Download the latest `.apk` from the repository's **Releases** page and install
+  it directly on any `arm64-v8a` Android 8.0+ (API 26+) device.
+- **Features:**
+  - Play as White, Play as Black, or toggle **Analyze** mode ON/OFF for live continuous search.
+  - Configurable **Multi-PV (`1–5` lines)** with per-line centipawn scores and color-coded board arrows.
+  - Simulations, Move Time, and Clock budgets, MCTS subtree reuse, `c_puct` & batch-size tuning,
+    and FEN copy/import.
+  - Bundled 3–4 piece Syzygy tablebases (`assets/syzygy`) plus one-tap in-app download of the
+    complete 5-piece Syzygy set from Lichess.
+  - Custom piece sprites from `assets/pieces/` and the `docs/Icon.png` launcher icon.
+
+**Build from source:**
+```bash
+# 1. Export checkpoint to ExecuTorch XNNPACK (dynamic batch 1..15)
+uv run python scripts/export_mobile.py --ckpt checkpoints/dagger_round_03_from_base.pt \
+    --out mobile/fixtures/lapis_xnnpack.pte
+
+# 2. Stage the .pte model, piece PNGs, and 3-4 piece Syzygy tables into Android assets
+uv run python scripts/prepare_android_assets.py
+
+# 3. Compile the debug APK (requires Android SDK/NDK + JDK 17)
+cd mobile/android
+gradle assembleDebug --no-daemon --console=plain
+# Output: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+### 6. Endgame tablebases (optional)
 ```bash
 # 3-4-5 piece Syzygy WDL + DTZ tables, ~984 MB (assets/syzygy/ is git-ignored)
 uv run python scripts/download_syzygy.py --out assets/syzygy --pieces 3,4,5
@@ -282,7 +314,7 @@ classes (290 `.rtbw` + `.rtbz` files); keeping all descriptors resident avoids t
 churn (and the descriptor-limit errors) caused by reopening the same tables on every probe. No
 caller needs to pass the argument — it is the default for the UCI server, eval, DAgger and the GUI.
 
-### 6. Improve with Stockfish-labelled data
+### 7. Improve with Stockfish-labelled data
 ```bash
 uv run python -m chessbot.sf_label --engine "$SF" --ckpt checkpoints/best.pt \
     --out data/sf1 --games 1000
@@ -292,7 +324,7 @@ uv run python -m chessbot.train --data data/processed data/sf1 \
 Compare the result with the previous checkpoint using the head-to-head evaluation below rather
 than validation loss, because the validation mix changes when you add data.
 
-### 7. DAgger rounds (collect -> label -> train)
+### 8. DAgger rounds (collect -> label -> train)
 `chessbot.dagger` runs one Dataset-Aggregation round at a time. Every round is immutable: the
 harvest (`data/dagger/harvest/round_NN.jsonl`) and the Stockfish-labelled shard
 (`data/dagger/round_NN/`, same format as `data/processed`) are written once and never
@@ -408,9 +440,15 @@ chessbot/
 │   ├── gui2.py           analysis board
 │   ├── gui_server.py     Lapis Studio: FastAPI + WebSocket backend
 │   └── static/           Lapis Studio frontend (index.html, style.css, app.js)
+├── mobile/
+│   ├── lapis-core/       portable C++20 MCTS, board encoder, Fathom Syzygy & unit tests
+│   ├── android/          Android NDK JNI bridge, ExecuTorch XNNPACK evaluator & Compose UI
+│   └── fixtures/         exported .pte model & golden parity test fixtures
 ├── assets/               piece images, opening book, optional syzygy tables
 ├── scripts/
-│   └── download_syzygy.py 3-4-5 piece Syzygy downloader (Lichess mirror)
+│   ├── download_syzygy.py        3-4-5 piece Syzygy downloader (Lichess mirror)
+│   ├── export_mobile.py          PyTorch -> ExecuTorch XNNPACK (.pte) exporter
+│   └── prepare_android_assets.py stages .pte model, piece PNGs & 3-4pc Syzygy into APK
 ├── tests/
 │   ├── test_syzygy.py    selection rules, MCTS/UCI wiring, real tables
 │   ├── test_gui_server.py telemetry parsing, game/clock state, go commands
@@ -447,11 +485,12 @@ engine cannot mask the original error during shutdown.
 
 ## Limitations
 
-- The search is written in Python. Batched evaluation makes it fast enough for thousands of
-  simulations per second on a GPU, but it is still far slower than Stockfish or Leela.
+- The Python search is fast enough for thousands of simulations per second on a GPU, and the native
+  C++20 mobile search runs on-device via ExecuTorch XNNPACK, though both remain slower than
+  classical alpha-beta engines like Stockfish.
 - Endgame tablebases are optional and cover 3-4-5 pieces only; there is no opening book in play.
-  The analysis board keeps its tree between moves, but the simple `gui.py` viewer still starts every
-  position from scratch.
+  The analysis board and Android app keep their search tree between moves, while the simple `gui.py`
+  viewer starts every position from scratch.
 - Strength is measured only against Stockfish's `UCI_Elo` handicap at short move times, so absolute
   strength (a real Elo) is not established.
 - The DAgger gains are measured against the previous checkpoint at short move times; a longer
@@ -468,7 +507,7 @@ engine cannot mask the original error during shutdown.
 
 [Lichess open database](https://database.lichess.org/) for the games, [Stockfish](https://stockfishchess.org/)
 for labelling and evaluation, [python-chess](https://python-chess.readthedocs.io/) for the rules
-and UCI handling, and [PyTorch](https://pytorch.org/). The approach is inspired by AlphaZero and
-Leela Chess Zero.
+and UCI handling, and [PyTorch](https://pytorch.org/) / [ExecuTorch](https://pytorch.org/executorch/).
+The approach is inspired by AlphaZero and Leela Chess Zero.
 
 <!-- Add a LICENSE file and state the license here. Credit the source/license of assets/pieces. -->
