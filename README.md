@@ -265,6 +265,7 @@ A self-contained, offline Android port (`mobile/android`, package `com.lapis.che
 native C++20 search engine (`mobile/lapis-core`) paired with an ExecuTorch XNNPACK `.pte` neural
 network evaluator (`batch_size` 1–15) and a Jetpack Compose UI:
 
+<p align="center"><img src="docs/android.png" alt="Lapis Chess Android" width="320" /></p>
 - **Prebuilt APK:** Download the latest `.apk` from the repository's **Releases** page and install
   it directly on any `arm64-v8a` Android 8.0+ (API 26+) device.
 - **Features:**
