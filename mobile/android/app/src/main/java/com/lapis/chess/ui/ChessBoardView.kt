@@ -140,8 +140,8 @@ fun ChessBoardView(
     var dragFromSq by remember { mutableStateOf<Int?>(null) }
     var dragOffset by remember { mutableStateOf(Offset.Zero) }
 
-    val lightSqColor = Color(0xFF9E9B93)
-    val darkSqColor = Color(0xFF4B4E54)
+    val lightSqColor = Color(0xFFF0D9B5)
+    val darkSqColor = Color(0xFFA89882)
     val selectedColor = Color(0xAA81B64C)
     val lastMoveColor = Color(0x77D4B13B)
 
