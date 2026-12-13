@@ -511,4 +511,5 @@ for labelling and evaluation, [python-chess](https://python-chess.readthedocs.io
 and UCI handling, and [PyTorch](https://pytorch.org/) / [ExecuTorch](https://pytorch.org/executorch/).
 The approach is inspired by AlphaZero and Leela Chess Zero.
 
-<!-- Add a LICENSE file and state the license here. Credit the source/license of assets/pieces. -->
+## License
+Released under the [MIT License](LICENSE) — Copyright (c) 2026 niniblade. Chess piece sprites in `assets/pieces/` are credited to their respective authors.
