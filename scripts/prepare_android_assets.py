@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage exported .pte model and 3-4 piece Syzygy tables into Android APK assets."""
+"""Stage exported .pte model, piece PNGs, and 3-4 piece Syzygy tables into Android APK assets."""
 
 from pathlib import Path
 import shutil
@@ -7,10 +7,12 @@ import shutil
 ROOT = Path(__file__).resolve().parent.parent
 PTE_SRC = ROOT / "mobile" / "fixtures" / "lapis_xnnpack.pte"
 TB_SRC = ROOT / "assets" / "syzygy"
+PIECES_SRC = ROOT / "assets" / "pieces"
 
 ANDROID_ASSETS = ROOT / "mobile" / "android" / "app" / "src" / "main" / "assets"
 MODEL_DST = ANDROID_ASSETS / "model" / "lapis_xnnpack.pte"
 TB_DST = ANDROID_ASSETS / "syzygy"
+PIECES_DST = ANDROID_ASSETS / "pieces"
 
 
 def is_three_or_four_piece(filename: str) -> bool:
@@ -31,6 +33,15 @@ def main() -> None:
     MODEL_DST.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(PTE_SRC, MODEL_DST)
     print(f"Copied model -> {MODEL_DST} ({MODEL_DST.stat().st_size / (1024 * 1024):.1f} MB)")
+
+    PIECES_DST.mkdir(parents=True, exist_ok=True)
+    piece_count = 0
+    if PIECES_SRC.exists():
+        for f in sorted(PIECES_SRC.iterdir()):
+            if f.suffix.lower() == ".png":
+                shutil.copy2(f, PIECES_DST / f.name)
+                piece_count += 1
+    print(f"Copied {piece_count} piece PNGs -> {PIECES_DST}")
 
     TB_DST.mkdir(parents=True, exist_ok=True)
     copied = 0
