@@ -1,0 +1,7 @@
+repo: https://github.com/jdart1/Fathom
+commit: c9c6fef0dddc05d2e242c183acf5833149ab676d
+119f19fa8714686798ca7be011e5b234f99c93aec751e9492f2664757d6c029d  /home/nini/Projects/chessbot/mobile/lapis-core/third_party/fathom/tbchess.c
+7ed0cc80626271342bfe413d6c421756b6851f977a064461f5f555e1b598df35  /home/nini/Projects/chessbot/mobile/lapis-core/third_party/fathom/tbprobe.c
+e5b8187eec89ef83e731ea92be8ca0df4b533d8d21075fc4e2c86b4b00d7b7c3  /home/nini/Projects/chessbot/mobile/lapis-core/third_party/fathom/stdendian.h
+69fe1821b471164bd759cf46c486d55b7fa727e348a5ee306b18d19537ac3a03  /home/nini/Projects/chessbot/mobile/lapis-core/third_party/fathom/tbconfig.h
+dc7808dc58c2a1af921a612f94041b917dfac94d3215a76a2b2b0c53c94ea561  /home/nini/Projects/chessbot/mobile/lapis-core/third_party/fathom/tbprobe.h
