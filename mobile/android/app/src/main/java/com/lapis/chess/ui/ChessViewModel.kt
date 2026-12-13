@@ -260,7 +260,7 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         if (enabled) {
-            launchEngineSearch(playMoveOnComplete = false, forceInfinite = true)
+            launchEngineSearch(playMoveOnComplete = false)
         } else {
             cancelSearch()
         }
@@ -273,7 +273,7 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
         engine?.updateConfig(updatedCfg)
         _uiState.update { it.copy(engineConfig = updatedCfg) }
         if (st.playerSide == PlayerSide.ANALYSIS && st.analysisEngineEnabled) {
-            launchEngineSearch(playMoveOnComplete = false, forceInfinite = true)
+            launchEngineSearch(playMoveOnComplete = false)
         }
     }
 
@@ -281,14 +281,14 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
         val st = _uiState.value
         if (st.isInitializing || st.gameStatus != "ONGOING") return
         if (st.isThinking) {
-            if (st.playerSide == PlayerSide.ANALYSIS) {
-                setAnalysisEngineEnabled(false)
-            } else {
-                engine?.stop()
-            }
-            return
-        }
-        launchEngineSearch(playMoveOnComplete = true, forceInfinite = false)
+          if (st.playerSide == PlayerSide.ANALYSIS && st.analysisEngineEnabled) {
+            setAnalysisEngineEnabled(false)
+          } else {
+            engine?.stop()
+          }
+    return
+}
+        launchEngineSearch(playMoveOnComplete = true)
     }
 
     private fun maybeTriggerEngine() {
@@ -303,32 +303,30 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         if (shouldEnginePlay) {
-            launchEngineSearch(playMoveOnComplete = true, forceInfinite = false)
+            launchEngineSearch(playMoveOnComplete = true)
         } else if (st.playerSide == PlayerSide.ANALYSIS && st.analysisEngineEnabled) {
-            launchEngineSearch(playMoveOnComplete = false, forceInfinite = true)
+            launchEngineSearch(playMoveOnComplete = false)
         }
     }
 
-    private fun launchEngineSearch(playMoveOnComplete: Boolean, forceInfinite: Boolean) {
+      private fun launchEngineSearch(playMoveOnComplete: Boolean) {
         val eng = engine ?: return
         val prevJob = searchJob
         engine?.stop()
         prevJob?.cancel()
 
         val st = _uiState.value
-        val params = when {
-            forceInfinite || (st.searchMode == SearchMode.ANALYSIS && !playMoveOnComplete) ->
-                SearchParams(infinite = true)
-            st.searchMode == SearchMode.NODES -> SearchParams(nodes = st.targetNodes)
-            st.searchMode == SearchMode.MOVETIME -> SearchParams(movetimeMs = st.moveTimeMs)
-            st.searchMode == SearchMode.CLOCK -> SearchParams(
-                wtimeMs = st.whiteTimeMs,
-                btimeMs = st.blackTimeMs,
-                wincMs = st.incrementMs,
-                bincMs = st.incrementMs
-            )
-            else -> SearchParams(nodes = st.targetNodes)
-        }
+        val params = when (st.searchMode) {
+          SearchMode.ANALYSIS -> SearchParams(infinite = true)
+          SearchMode.NODES -> SearchParams(nodes = st.targetNodes)
+          SearchMode.MOVETIME -> SearchParams(movetimeMs = st.moveTimeMs)
+          SearchMode.CLOCK -> SearchParams(
+             wtimeMs = st.whiteTimeMs,
+             btimeMs = st.blackTimeMs,
+             wincMs = st.incrementMs,
+            bincMs = st.incrementMs
+        )
+    }
 
         _uiState.update { it.copy(isThinking = true) }
         val fenSnapshot = st.currentFen
@@ -486,7 +484,7 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         if (st.playerSide == PlayerSide.ANALYSIS && st.analysisEngineEnabled) {
-            launchEngineSearch(playMoveOnComplete = false, forceInfinite = true)
+            launchEngineSearch(playMoveOnComplete = false)
         }
     }
 
@@ -509,7 +507,7 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
         )
         engine?.updateConfig(clampedCfg)
         val clockResetNeeded = (_uiState.value.baseTimeMs != baseTimeMs || _uiState.value.incrementMs != incrementMs)
-        val autoEnableAnalysis = (playerSide == PlayerSide.ANALYSIS && _uiState.value.playerSide != PlayerSide.ANALYSIS)
+        val autoEnableAnalysis = (playerSide == PlayerSide.ANALYSIS) && (_uiState.value.playerSide != PlayerSide.ANALYSIS || searchMode == SearchMode.ANALYSIS)
         _uiState.update {
             it.copy(
                 playerSide = playerSide,

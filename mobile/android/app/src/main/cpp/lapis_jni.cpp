@@ -318,15 +318,15 @@ Java_com_lapis_chess_engine_LapisNative_nativeSearch(
     }
 
     lapis::SearchLimits limits;
-    limits.nodes = nodes;
-    limits.movetime_ms = movetime_ms;
-    limits.wtime_ms = wtime_ms;
-    limits.btime_ms = btime_ms;
-    limits.winc_ms = winc_ms;
-    limits.binc_ms = binc_ms;
-    limits.movestogo = movestogo;
     limits.infinite = (infinite == JNI_TRUE);
-
+    limits.nodes = limits.infinite ? 0 : nodes;
+    limits.movetime_ms = limits.infinite ? 0 : movetime_ms;
+    limits.wtime_ms = limits.infinite ? 0 : wtime_ms;
+    limits.btime_ms = limits.infinite ? 0 : btime_ms;
+    limits.winc_ms = limits.infinite ? 0 : winc_ms;
+    limits.binc_ms = limits.infinite ? 0 : binc_ms;
+    limits.movestogo = limits.infinite ? 0 : movestogo;
+    
     jmethodID on_info_mid = nullptr;
     if (info_listener != nullptr) {
         jclass listener_cls = env->GetObjectClass(info_listener);

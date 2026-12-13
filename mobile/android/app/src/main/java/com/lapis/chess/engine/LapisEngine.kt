@@ -15,7 +15,7 @@ data class EngineConfig(
 )
 
 data class SearchParams(
-    val nodes: Long = 800L,
+    val nodes: Long = 0L,
     val movetimeMs: Long = 0L,
     val wtimeMs: Long = 0L,
     val btimeMs: Long = 0L,

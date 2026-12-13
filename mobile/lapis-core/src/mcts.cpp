@@ -374,7 +374,7 @@ SearchResult MCTSEngine::search(const chess::Board& root_board,
 
     const int effective_batch = evaluator_.effective_batch_size(config_.batch_size);
     const std::int64_t time_budget_ms = compute_time_budget_ms(root_board, limits);
-    const std::int64_t node_budget = limits.nodes;
+    const std::int64_t node_budget = limits.infinite ? 0 : limits.nodes;
 
     std::vector<float> batch_planes(static_cast<std::size_t>(effective_batch) * kInputSize, 0.0f);
     std::vector<float> batch_policies(static_cast<std::size_t>(effective_batch) * kNumActions, 0.0f);
