@@ -34,7 +34,6 @@ std::int64_t compute_time_budget_ms(const chess::Board& board, const SearchLimit
 }
 
 bool is_repeated_hash(const std::vector<std::uint64_t>& history, std::uint64_t hash) {
-    // Check prior occurrences in current game/search path (excluding current tail element).
     if (history.size() < 2) {
         return false;
     }
@@ -58,6 +57,7 @@ MCTSEngine::MCTSEngine(NNEvaluator& evaluator,
 void MCTSEngine::set_config(const MCTSConfig& config) {
     config_ = config;
     config_.batch_size = evaluator_.effective_batch_size(config.batch_size);
+    config_.multi_pv = std::clamp(config.multi_pv, 1, 5);
     if (config_.c_puct <= 0.0f) {
         config_.c_puct = 1.5f;
     }
@@ -76,46 +76,35 @@ void MCTSEngine::adopt_subtree(std::uint32_t old_root, const std::string& new_fe
     std::vector<Node> compact;
     compact.reserve(nodes_.size());
 
-    auto copy_rec = [&](auto& self, std::uint32_t old_idx) -> std::uint32_t {
-        const std::uint32_t new_idx = static_cast<std::uint32_t>(compact.size());
-        Node copy = nodes_[old_idx];
-        copy.virtual_loss = 0;
-        compact.push_back(copy);
+    Node root_copy = nodes_[old_root];
+    root_copy.move = chess::Move::NO_MOVE;
+    root_copy.virtual_loss = 0;
+    root_copy.first_child = kNullNode;
+    compact.push_back(root_copy);
 
-        if (copy.expanded && copy.num_children > 0 && copy.first_child != kNullNode) {
-            const std::uint32_t first_new = static_cast<std::uint32_t>(compact.size());
-            compact[new_idx].first_child = first_new;
-            // Reserve contiguous child slots first so sibling indices stay contiguous.
-            compact.resize(first_new + copy.num_children);
-            for (std::uint16_t i = 0; i < copy.num_children; ++i) {
-                const Node& old_child = nodes_[copy.first_child + i];
-                Node child_copy = old_child;
-                child_copy.virtual_loss = 0;
-                compact[first_new + i] = child_copy;
-            }
-            for (std::uint16_t i = 0; i < copy.num_children; ++i) {
-                const Node& old_child = nodes_[copy.first_child + i];
-                if (old_child.expanded && old_child.num_children > 0 &&
-                    old_child.first_child != kNullNode) {
-                    const std::uint32_t grand_first = static_cast<std::uint32_t>(compact.size());
-                    compact[first_new + i].first_child = grand_first;
-                    compact.resize(grand_first + old_child.num_children);
-                    for (std::uint16_t g = 0; g < old_child.num_children; ++g) {
-                        const std::uint32_t remapped = self(self, old_child.first_child + g);
-                        // Move constructed node into its contiguous slot and pop trailing duplicate.
-                        compact[grand_first + g] = compact[remapped];
-                        compact.pop_back();
-                    }
-                }
-            }
+    auto clone_children = [&](auto& self, std::uint32_t old_parent, std::uint32_t new_parent) -> void {
+        const Node& op = nodes_[old_parent];
+        if (!op.expanded || op.num_children == 0 || op.first_child == kNullNode) {
+            compact[new_parent].first_child = kNullNode;
+            compact[new_parent].num_children = 0;
+            return;
         }
-        return new_idx;
+        const std::uint32_t new_first = static_cast<std::uint32_t>(compact.size());
+        compact[new_parent].first_child = new_first;
+        for (std::uint16_t i = 0; i < op.num_children; ++i) {
+            Node c = nodes_[op.first_child + i];
+            c.virtual_loss = 0;
+            c.first_child = kNullNode;
+            compact.push_back(c);
+        }
+        for (std::uint16_t i = 0; i < op.num_children; ++i) {
+            self(self, op.first_child + i, new_first + i);
+        }
     };
 
-    copy_rec(copy_rec, old_root);
+    clone_children(clone_children, old_root, 0);
     nodes_ = std::move(compact);
     root_idx_ = 0;
-    nodes_[0].move = chess::Move::NO_MOVE;
     root_fen_ = new_fen;
 }
 
@@ -125,7 +114,6 @@ void MCTSEngine::prepare_root(const chess::Board& root_board) {
         if (root_fen_ == target_fen) {
             return;
         }
-        // Check 1-ply children (opponent reply) and 2-ply grandchildren (our move + opponent reply).
         chess::Board b1;
         b1.setFen(root_fen_);
         const Node& r = nodes_[root_idx_];
@@ -174,9 +162,9 @@ bool MCTSEngine::evaluate_terminal_state(const chess::Board& board,
         return false;
     }
     if (reason == chess::GameResultReason::CHECKMATE) {
-        out_value = -1.0f;  // Side to move is checkmated
+        out_value = -1.0f;
     } else {
-        out_value = 0.0f;   // Stalemate, 50-move draw, or insufficient material
+        out_value = 0.0f;
     }
     return true;
 }
@@ -241,9 +229,9 @@ void MCTSEngine::backup_path(const std::vector<std::uint32_t>& path, float leaf_
     }
 }
 
-std::vector<chess::Move> MCTSEngine::extract_pv(std::uint32_t root_idx, int max_len) const {
+std::vector<chess::Move> MCTSEngine::extract_pv(std::uint32_t start_idx, int max_len) const {
     std::vector<chess::Move> pv;
-    std::uint32_t cur = root_idx;
+    std::uint32_t cur = start_idx;
     for (int d = 0; d < max_len && cur != kNullNode; ++d) {
         const Node& n = nodes_[cur];
         if (!n.expanded || n.num_children == 0 || n.first_child == kNullNode) {
@@ -270,13 +258,59 @@ std::vector<chess::Move> MCTSEngine::extract_pv(std::uint32_t root_idx, int max_
     return pv;
 }
 
+std::vector<PvLine> MCTSEngine::extract_multipv(std::uint32_t root_idx, int count, int max_len) const {
+    std::vector<PvLine> lines;
+    if (root_idx == kNullNode) return lines;
+    const Node& r = nodes_[root_idx];
+    if (!r.expanded || r.num_children == 0 || r.first_child == kNullNode) {
+        return lines;
+    }
+
+    std::vector<std::uint32_t> child_indices;
+    child_indices.reserve(r.num_children);
+    for (std::uint16_t i = 0; i < r.num_children; ++i) {
+        child_indices.push_back(r.first_child + i);
+    }
+
+    std::sort(child_indices.begin(), child_indices.end(), [&](std::uint32_t a, std::uint32_t b) {
+        const Node& na = nodes_[a];
+        const Node& nb = nodes_[b];
+        if (na.visits != nb.visits) return na.visits > nb.visits;
+        return na.prior > nb.prior;
+    });
+
+    const int limit = std::min<int>(std::clamp(count, 1, 5), static_cast<int>(child_indices.size()));
+    const float fallback_root_q = (r.visits > 0) ? static_cast<float>(r.value_sum / r.visits) : 0.0f;
+
+    for (int k = 0; k < limit; ++k) {
+        const std::uint32_t c_idx = child_indices[static_cast<std::size_t>(k)];
+        const Node& c = nodes_[c_idx];
+        if (c.visits <= 0 && k > 0) {
+            break;
+        }
+        PvLine line;
+        line.rank = k + 1;
+        line.visits = c.visits;
+        const float q_root = (c.visits > 0)
+                                 ? static_cast<float>(-c.value_sum / static_cast<double>(c.visits))
+                                 : fallback_root_q;
+        line.score_cp = value_to_cp(q_root);
+        line.moves.push_back(c.move);
+        auto tail = extract_pv(c_idx, std::max(1, max_len - 1));
+        line.moves.insert(line.moves.end(), tail.begin(), tail.end());
+        lines.push_back(std::move(line));
+    }
+    return lines;
+}
+
 SearchInfo MCTSEngine::build_info(std::uint32_t root_idx,
                                   std::int64_t nodes,
                                   std::int64_t elapsed_ms,
                                   std::uint64_t tbhits,
                                   int seldepth) const {
     SearchInfo info;
-    info.pv = extract_pv(root_idx);
+    info.multipv = extract_multipv(root_idx, config_.multi_pv);
+    info.pv = !info.multipv.empty() ? info.multipv[0].moves : extract_pv(root_idx);
     info.depth = std::max(1, static_cast<int>(info.pv.size()));
     info.seldepth = std::max(info.depth, seldepth);
     info.nodes = nodes;
@@ -284,9 +318,13 @@ SearchInfo MCTSEngine::build_info(std::uint32_t root_idx,
     info.nps = (elapsed_ms > 0) ? ((nodes * 1000) / elapsed_ms) : (nodes * 1000);
     info.tbhits = tbhits;
 
-    const Node& r = nodes_[root_idx];
-    const float root_q = (r.visits > 0) ? static_cast<float>(r.value_sum / r.visits) : 0.0f;
-    info.score_cp = value_to_cp(root_q);
+    if (!info.multipv.empty()) {
+        info.score_cp = info.multipv[0].score_cp;
+    } else {
+        const Node& r = nodes_[root_idx];
+        const float root_q = (r.visits > 0) ? static_cast<float>(r.value_sum / r.visits) : 0.0f;
+        info.score_cp = value_to_cp(root_q);
+    }
     return info;
 }
 
@@ -307,6 +345,7 @@ SearchResult MCTSEngine::search(const chess::Board& root_board,
             res.tbhits = tb_root->tbhits;
             res.from_syzygy = true;
             res.pv = {tb_root->move};
+            res.multipv = {PvLine{1, value_to_cp(res.root_value), 1, res.pv}};
 
             if (on_info) {
                 SearchInfo info;
@@ -318,6 +357,7 @@ SearchResult MCTSEngine::search(const chess::Board& root_board,
                 info.score_cp = value_to_cp(res.root_value);
                 info.tbhits = res.tbhits;
                 info.pv = res.pv;
+                info.multipv = res.multipv;
                 on_info(info);
             }
             return res;
@@ -345,7 +385,6 @@ SearchResult MCTSEngine::search(const chess::Board& root_board,
     int max_seldepth = 1;
     auto last_info_tp = start_tp;
 
-    // Ensure root is expanded before batched selection starts
     if (!nodes_[root_idx_].expanded) {
         encode_board(root_board, batch_planes.data());
         if (evaluator_.evaluate_batch(batch_planes.data(), 1, batch_policies.data(), batch_values.data())) {
@@ -354,7 +393,6 @@ SearchResult MCTSEngine::search(const chess::Board& root_board,
             nodes_[root_idx_].value_sum += static_cast<double>(batch_values[0]);
             sims_done += 1;
         } else {
-            // Fallback uniform prior if evaluator failed
             expand_node(root_idx_, root_board, batch_policies.data());
         }
     }
@@ -420,7 +458,6 @@ SearchResult MCTSEngine::search(const chess::Board& root_board,
                     const std::uint32_t c_idx = parent.first_child + i;
                     const Node& c = nodes_[c_idx];
                     const float denom = static_cast<float>(c.visits + c.virtual_loss);
-                    // Child value is stored from child's STM perspective, so negate for parent.
                     const float q_parent =
                         (denom > 0.0f)
                             ? static_cast<float>(-(c.value_sum - static_cast<double>(c.virtual_loss) * config_.virtual_loss) /
@@ -447,7 +484,6 @@ SearchResult MCTSEngine::search(const chess::Board& root_board,
 
             max_seldepth = std::max(max_seldepth, static_cast<int>(path.size()));
 
-            // Check terminal or Syzygy leaf before queuing NN evaluation
             float term_val = 0.0f;
             if (nodes_[cur].terminal) {
                 for (std::size_t k = 1; k < path.size(); ++k) {
@@ -486,7 +522,6 @@ SearchResult MCTSEngine::search(const chess::Board& root_board,
                 }
             }
 
-            // Queue leaf for neural evaluation (deduplicating colliding paths in the same batch)
             int slot = -1;
             const auto found = leaf_to_slot.find(cur);
             if (found != leaf_to_slot.end()) {
@@ -539,7 +574,6 @@ SearchResult MCTSEngine::search(const chess::Board& root_board,
         }
     }
 
-    // Pick root child with highest visit count (tie-broken by prior)
     const Node& r = nodes_[root_idx_];
     chess::Move chosen = root_legal[0];
     std::int32_t best_visits = -1;
@@ -573,7 +607,8 @@ SearchResult MCTSEngine::search(const chess::Board& root_board,
     out.nodes = sims_done;
     out.tbhits = tbhits;
     out.from_syzygy = false;
-    out.pv = extract_pv(root_idx_);
+    out.multipv = extract_multipv(root_idx_, config_.multi_pv);
+    out.pv = !out.multipv.empty() ? out.multipv[0].moves : extract_pv(root_idx_);
     if (out.pv.empty()) {
         out.pv.push_back(chosen);
     }

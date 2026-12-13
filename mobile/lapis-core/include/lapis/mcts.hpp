@@ -19,6 +19,7 @@ struct MCTSConfig {
     bool reuse_tree = true;
     bool use_syzygy = true;
     int info_interval_ms = 200;
+    int multi_pv = 1;  // Clamped to [1, 5]
 };
 
 struct SearchLimits {
@@ -32,6 +33,13 @@ struct SearchLimits {
     bool infinite = false;
 };
 
+struct PvLine {
+    int rank = 1;
+    int score_cp = 0;
+    std::int32_t visits = 0;
+    std::vector<chess::Move> moves;
+};
+
 struct SearchInfo {
     int depth = 0;
     int seldepth = 0;
@@ -43,6 +51,7 @@ struct SearchInfo {
     int mate_in = 0;
     std::uint64_t tbhits = 0;
     std::vector<chess::Move> pv;
+    std::vector<PvLine> multipv;
 };
 
 struct SearchResult {
@@ -52,6 +61,7 @@ struct SearchResult {
     std::uint64_t tbhits = 0;
     bool from_syzygy = false;
     std::vector<chess::Move> pv;
+    std::vector<PvLine> multipv;
 };
 
 using InfoCallback = std::function<void(const SearchInfo&)>;
@@ -101,7 +111,8 @@ private:
                      const chess::Board& board,
                      const float* policy_logits_4162);
     void backup_path(const std::vector<std::uint32_t>& path, float leaf_value);
-    std::vector<chess::Move> extract_pv(std::uint32_t root_idx, int max_len = 32) const;
+    std::vector<chess::Move> extract_pv(std::uint32_t start_idx, int max_len = 32) const;
+    std::vector<PvLine> extract_multipv(std::uint32_t root_idx, int count, int max_len = 16) const;
     SearchInfo build_info(std::uint32_t root_idx,
                           std::int64_t nodes,
                           std::int64_t elapsed_ms,

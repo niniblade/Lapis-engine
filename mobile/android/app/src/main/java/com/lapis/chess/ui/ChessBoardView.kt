@@ -291,14 +291,23 @@ fun ChessBoardView(
                 }
             }
 
-            // 5. PV Best Move Arrow Overlay
-            pvArrows.forEachIndexed { idx, (fromSq, toSq) ->
+            // 5. Multi-PV Best Move Arrows Overlay (up to 5 lines)
+            val arrowPalette = listOf(
+                Color(0xCC81B64C),
+                Color(0x994EA8DE),
+                Color(0x88F4A261),
+                Color(0x88B388EB),
+                Color(0x884DB6AC)
+            )
+            pvArrows.asReversed().forEachIndexed { revIdx, (fromSq, toSq) ->
+                val idx = pvArrows.lastIndex - revIdx
                 val fTl = squareTopLeft(fromSq)
                 val tTl = squareTopLeft(toSq)
                 val start = Offset(fTl.x + sqPx / 2f, fTl.y + sqPx / 2f)
                 val end = Offset(tTl.x + sqPx / 2f, tTl.y + sqPx / 2f)
-                val arrowColor = if (idx == 0) Color(0xBB81B64C) else Color(0x774EA8DE)
-                drawBoardArrow(start, end, sqPx, arrowColor)
+                val arrowColor = arrowPalette[idx.coerceIn(0, arrowPalette.lastIndex)]
+                val scale = if (idx == 0) 1.0f else 0.78f
+                drawBoardArrow(start, end, sqPx * scale, arrowColor)
             }
 
             // 6. Actively Dragged Piece

@@ -1,6 +1,7 @@
 package com.lapis.chess.ui
 
 import com.lapis.chess.engine.EngineConfig
+import com.lapis.chess.engine.EnginePvLine
 import com.lapis.chess.engine.LiveSearchTelemetry
 
 enum class PlayerSide(val label: String) {
@@ -31,18 +32,19 @@ data class GameUiState(
     val currentFen: String = INITIAL_FEN,
     val legalMoves: List<String> = emptyList(),
     val selectedSquare: Int? = null,
-    val pendingPromotion: Pair<Int, Int>? = null, // (fromSq, toSq)
+    val pendingPromotion: Pair<Int, Int>? = null,
     val lastMove: Pair<Int, Int>? = null,
     val inCheck: Boolean = false,
-    val gameStatus: String = "ONGOING", // ONGOING, CHECKMATE, STALEMATE, etc.
+    val gameStatus: String = "ONGOING",
     val moveHistory: List<MoveRecord> = emptyList(),
     val boardFlipped: Boolean = false,
     val playerSide: PlayerSide = PlayerSide.WHITE,
+    val analysisEngineEnabled: Boolean = false,
     val searchMode: SearchMode = SearchMode.NODES,
     val targetNodes: Long = 800L,
     val moveTimeMs: Long = 1000L,
-    val baseTimeMs: Long = 300_000L, // 5 min
-    val incrementMs: Long = 3_000L,  // 3 sec
+    val baseTimeMs: Long = 300_000L,
+    val incrementMs: Long = 3_000L,
     val whiteTimeMs: Long = 300_000L,
     val blackTimeMs: Long = 300_000L,
     val engineConfig: EngineConfig = EngineConfig(),
@@ -52,6 +54,7 @@ data class GameUiState(
     val evalMateIn: Int = 0,
     val fromSyzygy: Boolean = false,
     val telemetry: LiveSearchTelemetry? = null,
+    val multiPvLines: List<EnginePvLine> = emptyList(),
     val pvArrows: List<Pair<Int, Int>> = emptyList(),
     val syzygyDir: String = "",
     val syzygyFileCount: Int = 0,
@@ -63,7 +66,6 @@ data class GameUiState(
 }
 
 object SquareUtils {
-    // Square index: 0 = a1, 7 = h1, 56 = a8, 63 = h8
     fun parseUciSquare(sq: String): Int {
         if (sq.length < 2) return -1
         val file = sq[0] - 'a'
@@ -90,7 +92,6 @@ object SquareUtils {
         return parts.getOrElse(1) { "w" } == "w"
     }
 
-    // Returns 64-char array indexed by sq (0=a1..63=h8), '.' for empty
     fun parseBoardPieces(fen: String): CharArray {
         val board = CharArray(64) { '.' }
         val placement = fen.substringBefore(' ')

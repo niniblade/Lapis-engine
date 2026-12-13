@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.lapis.chess.data.SyzygyDownloader
 import com.lapis.chess.engine.AssetExtractor
 import com.lapis.chess.engine.EngineConfig
+import com.lapis.chess.engine.EnginePvLine
 import com.lapis.chess.engine.LapisEngine
 import com.lapis.chess.engine.SearchParams
 import kotlinx.coroutines.Job
@@ -40,15 +41,27 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
                 launch {
                     eng.telemetry.collect { info ->
                         if (info != null) {
-                            val whiteTurn = SquareUtils.isWhiteToMove(_uiState.value.currentFen)
+                            val st = _uiState.value
+                            val whiteTurn = SquareUtils.isWhiteToMove(st.currentFen)
                             val whiteCp = if (whiteTurn) info.scoreCp else -info.scoreCp
-                            val arrows = info.pv.take(2).mapNotNull { SquareUtils.parseUciMove(it) }
+                            val normalizedLines = info.multiPv.map { line ->
+                                line.copy(scoreCp = if (whiteTurn) line.scoreCp else -line.scoreCp)
+                            }
+                            val numLines = st.engineConfig.multiPv.coerceIn(1, 5)
+                            val arrows = if (normalizedLines.isNotEmpty()) {
+                                normalizedLines.take(numLines).mapNotNull { line ->
+                                    line.moves.firstOrNull()?.let { SquareUtils.parseUciMove(it) }
+                                }
+                            } else {
+                                info.pv.take(1).mapNotNull { SquareUtils.parseUciMove(it) }
+                            }
                             _uiState.update {
                                 it.copy(
                                     telemetry = info,
                                     evalScoreCp = whiteCp,
                                     evalIsMate = info.isMate,
                                     evalMateIn = if (whiteTurn) info.mateIn else -info.mateIn,
+                                    multiPvLines = normalizedLines,
                                     pvArrows = arrows
                                 )
                             }
@@ -115,7 +128,6 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
         val st = _uiState.value
         if (st.isInitializing || st.gameStatus != "ONGOING" || st.pendingPromotion != null) return
 
-        // If human turn in White/Black mode, block moves on opponent's turn
         val whiteTurn = SquareUtils.isWhiteToMove(st.currentFen)
         if ((st.playerSide == PlayerSide.WHITE && !whiteTurn) ||
             (st.playerSide == PlayerSide.BLACK && whiteTurn)
@@ -143,7 +155,6 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Select own piece
         val pieces = SquareUtils.parseBoardPieces(st.currentFen)
         val piece = pieces[sq]
         val isOwnPiece = if (whiteTurn) piece.isUpperCase() else piece.isLowerCase()
@@ -181,7 +192,7 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(pendingPromotion = null, selectedSquare = null) }
     }
 
-    private fun playUserMove(uciMove: String) {
+    fun playUserMove(uciMove: String) {
         cancelSearch()
         if (!applyMoveInternal(uciMove)) return
         maybeTriggerEngine()
@@ -234,20 +245,50 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
                 moveHistory = it.moveHistory + record,
                 whiteTimeMs = newWhiteTime,
                 blackTimeMs = newBlackTime,
+                multiPvLines = emptyList(),
                 pvArrows = emptyList()
             )
         }
         return true
     }
 
+    fun setAnalysisEngineEnabled(enabled: Boolean) {
+        _uiState.update {
+            it.copy(
+                playerSide = if (enabled) PlayerSide.ANALYSIS else it.playerSide,
+                analysisEngineEnabled = enabled
+            )
+        }
+        if (enabled) {
+            launchEngineSearch(playMoveOnComplete = false, forceInfinite = true)
+        } else {
+            cancelSearch()
+        }
+    }
+
+    fun setMultiPvCount(lines: Int) {
+        val clamped = lines.coerceIn(1, 5)
+        val st = _uiState.value
+        val updatedCfg = st.engineConfig.copy(multiPv = clamped)
+        engine?.updateConfig(updatedCfg)
+        _uiState.update { it.copy(engineConfig = updatedCfg) }
+        if (st.playerSide == PlayerSide.ANALYSIS && st.analysisEngineEnabled) {
+            launchEngineSearch(playMoveOnComplete = false, forceInfinite = true)
+        }
+    }
+
     fun triggerEngineMoveNow() {
         val st = _uiState.value
         if (st.isInitializing || st.gameStatus != "ONGOING") return
         if (st.isThinking) {
-            engine?.stop()
+            if (st.playerSide == PlayerSide.ANALYSIS) {
+                setAnalysisEngineEnabled(false)
+            } else {
+                engine?.stop()
+            }
             return
         }
-        launchEngineSearch(playMoveOnComplete = true)
+        launchEngineSearch(playMoveOnComplete = true, forceInfinite = false)
     }
 
     private fun maybeTriggerEngine() {
@@ -262,27 +303,31 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         if (shouldEnginePlay) {
-            launchEngineSearch(playMoveOnComplete = true)
-        } else if (st.playerSide == PlayerSide.ANALYSIS && st.searchMode == SearchMode.ANALYSIS) {
-            launchEngineSearch(playMoveOnComplete = false)
+            launchEngineSearch(playMoveOnComplete = true, forceInfinite = false)
+        } else if (st.playerSide == PlayerSide.ANALYSIS && st.analysisEngineEnabled) {
+            launchEngineSearch(playMoveOnComplete = false, forceInfinite = true)
         }
     }
 
-    private fun launchEngineSearch(playMoveOnComplete: Boolean) {
+    private fun launchEngineSearch(playMoveOnComplete: Boolean, forceInfinite: Boolean) {
         val eng = engine ?: return
-        cancelSearch()
+        val prevJob = searchJob
+        engine?.stop()
+        prevJob?.cancel()
 
         val st = _uiState.value
-        val params = when (st.searchMode) {
-            SearchMode.NODES -> SearchParams(nodes = st.targetNodes)
-            SearchMode.MOVETIME -> SearchParams(movetimeMs = st.moveTimeMs)
-            SearchMode.CLOCK -> SearchParams(
+        val params = when {
+            forceInfinite || (st.searchMode == SearchMode.ANALYSIS && !playMoveOnComplete) ->
+                SearchParams(infinite = true)
+            st.searchMode == SearchMode.NODES -> SearchParams(nodes = st.targetNodes)
+            st.searchMode == SearchMode.MOVETIME -> SearchParams(movetimeMs = st.moveTimeMs)
+            st.searchMode == SearchMode.CLOCK -> SearchParams(
                 wtimeMs = st.whiteTimeMs,
                 btimeMs = st.blackTimeMs,
                 wincMs = st.incrementMs,
                 bincMs = st.incrementMs
             )
-            SearchMode.ANALYSIS -> SearchParams(infinite = !playMoveOnComplete, nodes = if (playMoveOnComplete) st.targetNodes else 0L)
+            else -> SearchParams(nodes = st.targetNodes)
         }
 
         _uiState.update { it.copy(isThinking = true) }
@@ -290,17 +335,34 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
         val hashesSnapshot = historyHashes.toLongArray()
 
         searchJob = viewModelScope.launch {
+            prevJob?.join()
+            if (!isActive) return@launch
+            _uiState.update { it.copy(isThinking = true) }
             val result = eng.search(fenSnapshot, hashesSnapshot, params)
+            if (!isActive) return@launch
             val whiteTurn = SquareUtils.isWhiteToMove(fenSnapshot)
             val whiteValue = if (whiteTurn) result.rootValue else -result.rootValue
             val whiteCp = (whiteValue.coerceIn(-0.999f, 0.999f) * 600f).roundToInt()
+
+            val normalizedLines: List<EnginePvLine> = result.multiPv.map { line ->
+                line.copy(scoreCp = if (whiteTurn) line.scoreCp else -line.scoreCp)
+            }
+            val numLines = _uiState.value.engineConfig.multiPv.coerceIn(1, 5)
+            val arrows = if (normalizedLines.isNotEmpty()) {
+                normalizedLines.take(numLines).mapNotNull { line ->
+                    line.moves.firstOrNull()?.let { SquareUtils.parseUciMove(it) }
+                }
+            } else {
+                result.pv.take(1).mapNotNull { SquareUtils.parseUciMove(it) }
+            }
 
             _uiState.update {
                 it.copy(
                     isThinking = false,
                     evalScoreCp = if (result.fromSyzygy) (whiteValue * 999f).roundToInt() else whiteCp,
                     fromSyzygy = result.fromSyzygy,
-                    pvArrows = result.pv.take(2).mapNotNull { m -> SquareUtils.parseUciMove(m) }
+                    multiPvLines = normalizedLines,
+                    pvArrows = arrows
                 )
             }
 
@@ -313,7 +375,6 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
     private fun cancelSearch() {
         engine?.stop()
         searchJob?.cancel()
-        searchJob = null
         _uiState.update { it.copy(isThinking = false) }
     }
 
@@ -343,6 +404,7 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
                 evalIsMate = false,
                 fromSyzygy = false,
                 telemetry = null,
+                multiPvLines = emptyList(),
                 pvArrows = emptyList()
             )
         }
@@ -376,6 +438,7 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
                 evalIsMate = false,
                 fromSyzygy = false,
                 telemetry = null,
+                multiPvLines = emptyList(),
                 pvArrows = emptyList()
             )
         }
@@ -392,7 +455,6 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
         eng.clearTree()
         historyHashes.clear()
 
-        // In vs-engine mode, take back 2 plies if possible so it returns to human's turn
         val pliesToDrop = if (st.playerSide != PlayerSide.ANALYSIS && st.moveHistory.size >= 2 && !st.isThinking) 2 else 1
         val targetHistory = st.moveHistory.dropLast(pliesToDrop)
 
@@ -419,8 +481,12 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
                 inCheck = inCheck,
                 gameStatus = "ONGOING",
                 moveHistory = targetHistory,
+                multiPvLines = emptyList(),
                 pvArrows = emptyList()
             )
+        }
+        if (st.playerSide == PlayerSide.ANALYSIS && st.analysisEngineEnabled) {
+            launchEngineSearch(playMoveOnComplete = false, forceInfinite = true)
         }
     }
 
@@ -437,12 +503,17 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
         incrementMs: Long,
         engineConfig: EngineConfig
     ) {
-        val clampedCfg = engineConfig.copy(batchSize = engineConfig.batchSize.coerceIn(1, 15))
+        val clampedCfg = engineConfig.copy(
+            batchSize = engineConfig.batchSize.coerceIn(1, 15),
+            multiPv = engineConfig.multiPv.coerceIn(1, 5)
+        )
         engine?.updateConfig(clampedCfg)
         val clockResetNeeded = (_uiState.value.baseTimeMs != baseTimeMs || _uiState.value.incrementMs != incrementMs)
+        val autoEnableAnalysis = (playerSide == PlayerSide.ANALYSIS && _uiState.value.playerSide != PlayerSide.ANALYSIS)
         _uiState.update {
             it.copy(
                 playerSide = playerSide,
+                analysisEngineEnabled = if (playerSide != PlayerSide.ANALYSIS) false else (it.analysisEngineEnabled || autoEnableAnalysis),
                 searchMode = searchMode,
                 targetNodes = targetNodes,
                 moveTimeMs = moveTimeMs,
@@ -452,6 +523,9 @@ class ChessViewModel(application: Application) : AndroidViewModel(application) {
                 blackTimeMs = if (clockResetNeeded) baseTimeMs else it.blackTimeMs,
                 engineConfig = clampedCfg
             )
+        }
+        if (playerSide != PlayerSide.ANALYSIS) {
+            cancelSearch()
         }
         maybeTriggerEngine()
     }

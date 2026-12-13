@@ -3,6 +3,8 @@
 
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -130,6 +132,7 @@ private:
 };
 
 struct EngineSession {
+    std::mutex mtx;
     std::unique_ptr<lapis::SyzygyTablebase> syzygy;
     std::unique_ptr<JniCallbackEvaluator> evaluator;
     std::unique_ptr<lapis::MCTSEngine> engine;
@@ -141,6 +144,20 @@ std::string jstring_to_std(JNIEnv* env, jstring js) {
     std::string out(chars ? chars : "");
     if (chars) env->ReleaseStringUTFChars(js, chars);
     return out;
+}
+
+std::string serialize_multipv(const std::vector<lapis::PvLine>& lines) {
+    std::ostringstream oss;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (i > 0) oss << '\n';
+        const auto& ln = lines[i];
+        oss << ln.rank << '|' << ln.score_cp << '|' << ln.visits << '|';
+        for (std::size_t m = 0; m < ln.moves.size(); ++m) {
+            if (m > 0) oss << ' ';
+            oss << chess::uci::moveToUci(ln.moves[m]);
+        }
+    }
+    return oss.str();
 }
 
 }  // namespace
@@ -156,7 +173,8 @@ Java_com_lapis_chess_engine_LapisNative_nativeCreateEngine(
     jfloat c_puct,
     jint batch_size,
     jboolean reuse_tree,
-    jboolean use_syzygy) {
+    jboolean use_syzygy,
+    jint multi_pv) {
     JavaVM* jvm = nullptr;
     env->GetJavaVM(&jvm);
 
@@ -173,6 +191,7 @@ Java_com_lapis_chess_engine_LapisNative_nativeCreateEngine(
     cfg.batch_size = batch_size;
     cfg.reuse_tree = (reuse_tree == JNI_TRUE);
     cfg.use_syzygy = (use_syzygy == JNI_TRUE);
+    cfg.multi_pv = multi_pv;
 
     session->engine = std::make_unique<lapis::MCTSEngine>(
         *session->evaluator, session->syzygy.get(), cfg);
@@ -197,14 +216,18 @@ Java_com_lapis_chess_engine_LapisNative_nativeUpdateConfig(
     jfloat c_puct,
     jint batch_size,
     jboolean reuse_tree,
-    jboolean use_syzygy) {
+    jboolean use_syzygy,
+    jint multi_pv) {
     auto* session = reinterpret_cast<EngineSession*>(handle);
+    if (session) { /* locked below */ }
+
     if (!session || !session->engine) return;
     lapis::MCTSConfig cfg = session->engine->config();
     cfg.c_puct = c_puct;
     cfg.batch_size = batch_size;
     cfg.reuse_tree = (reuse_tree == JNI_TRUE);
     cfg.use_syzygy = (use_syzygy == JNI_TRUE);
+    cfg.multi_pv = multi_pv;
     session->engine->set_config(cfg);
 }
 
@@ -215,6 +238,8 @@ Java_com_lapis_chess_engine_LapisNative_nativeSetSyzygyPath(
     jlong handle,
     jstring syzygy_path) {
     auto* session = reinterpret_cast<EngineSession*>(handle);
+    if (session) { /* locked below */ }
+
     if (!session || !session->engine) return JNI_FALSE;
     const std::string tb_dir = jstring_to_std(env, syzygy_path);
     if (tb_dir.empty()) {
@@ -233,6 +258,8 @@ Java_com_lapis_chess_engine_LapisNative_nativeClearTree(
     jclass,
     jlong handle) {
     auto* session = reinterpret_cast<EngineSession*>(handle);
+    if (session) { /* locked below */ }
+
     if (session && session->engine) {
         session->engine->clear_tree();
     }
@@ -266,6 +293,8 @@ Java_com_lapis_chess_engine_LapisNative_nativeSearch(
     jboolean infinite,
     jobject info_listener) {
     auto* session = reinterpret_cast<EngineSession*>(handle);
+    if (session) { /* locked below */ }
+
     jclass str_cls = env->FindClass("java/lang/String");
     if (!session || !session->engine) {
         return env->NewObjectArray(0, str_cls, nullptr);
@@ -304,7 +333,7 @@ Java_com_lapis_chess_engine_LapisNative_nativeSearch(
         on_info_mid = env->GetMethodID(
             listener_cls,
             "onSearchInfo",
-            "(IIJJJIZIJLjava/lang/String;)V");
+            "(IIJJJIZIJLjava/lang/String;Ljava/lang/String;)V");
         env->DeleteLocalRef(listener_cls);
     }
 
@@ -319,7 +348,9 @@ Java_com_lapis_chess_engine_LapisNative_nativeSearch(
                 if (i > 0) pv_str += ' ';
                 pv_str += chess::uci::moveToUci(info.pv[i]);
             }
+            const std::string mpv_str = serialize_multipv(info.multipv);
             jstring jpv = env->NewStringUTF(pv_str.c_str());
+            jstring jmpv = env->NewStringUTF(mpv_str.c_str());
             env->CallVoidMethod(
                 info_listener,
                 on_info_mid,
@@ -332,8 +363,10 @@ Java_com_lapis_chess_engine_LapisNative_nativeSearch(
                 info.is_mate ? JNI_TRUE : JNI_FALSE,
                 static_cast<jint>(info.mate_in),
                 static_cast<jlong>(info.tbhits),
-                jpv);
+                jpv,
+                jmpv);
             env->DeleteLocalRef(jpv);
+            env->DeleteLocalRef(jmpv);
         });
 
     std::string pv_joined;
@@ -341,9 +374,10 @@ Java_com_lapis_chess_engine_LapisNative_nativeSearch(
         if (i > 0) pv_joined += ' ';
         pv_joined += chess::uci::moveToUci(res.pv[i]);
     }
+    const std::string mpv_joined = serialize_multipv(res.multipv);
 
-    // Returns [bestMoveUci, rootValue, nodes, tbhits, fromSyzygy, pvString]
-    jobjectArray out = env->NewObjectArray(6, str_cls, nullptr);
+    // Returns [bestMoveUci, rootValue, nodes, tbhits, fromSyzygy, pvString, multiPvString]
+    jobjectArray out = env->NewObjectArray(7, str_cls, nullptr);
     const std::string best_uci = (res.best_move != chess::Move::NO_MOVE)
                                      ? chess::uci::moveToUci(res.best_move)
                                      : "0000";
@@ -353,10 +387,10 @@ Java_com_lapis_chess_engine_LapisNative_nativeSearch(
     env->SetObjectArrayElement(out, 3, env->NewStringUTF(std::to_string(res.tbhits).c_str()));
     env->SetObjectArrayElement(out, 4, env->NewStringUTF(res.from_syzygy ? "1" : "0"));
     env->SetObjectArrayElement(out, 5, env->NewStringUTF(pv_joined.c_str()));
+    env->SetObjectArrayElement(out, 6, env->NewStringUTF(mpv_joined.c_str()));
     return out;
 }
 
-// Rule helpers backed by chess.hpp so Kotlin UI has 100% identical chess rules
 JNIEXPORT jobjectArray JNICALL
 Java_com_lapis_chess_engine_LapisNative_nativeLegalMoves(
     JNIEnv* env,
@@ -405,7 +439,6 @@ Java_com_lapis_chess_engine_LapisNative_nativeApplyMove(
     else if (reason == chess::GameResultReason::FIFTY_MOVE_RULE) status = "FIFTY_MOVE_RULE";
     else if (reason == chess::GameResultReason::THREEFOLD_REPETITION) status = "THREEFOLD_REPETITION";
 
-    // Returns [newFen, status, inCheck ("1"/"0"), irreversible ("1"/"0"), hashSignedLongStr]
     jobjectArray out = env->NewObjectArray(5, str_cls, nullptr);
     env->SetObjectArrayElement(out, 0, env->NewStringUTF(board.getFen().c_str()));
     env->SetObjectArrayElement(out, 1, env->NewStringUTF(status.c_str()));

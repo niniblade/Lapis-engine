@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -22,10 +23,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.lapis.chess.engine.EngineConfig
+import com.lapis.chess.engine.EnginePvLine
 import kotlin.math.roundToInt
 
 private val BgDark = Color(0xFF161512)
@@ -82,14 +85,14 @@ fun LapisChessScreen(vm: ChessViewModel = viewModel()) {
                 ),
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Lapis Chess", fontWeight = FontWeight.Bold, fontSize = 19.sp)
+                        Text("Lapis Chess", fontWeight = FontWeight.Bold, fontSize = 18.sp)
                         Spacer(modifier = Modifier.width(8.dp))
                         Surface(
                             color = CardDark,
                             shape = RoundedCornerShape(6.dp)
                         ) {
                             Text(
-                                text = "XNNPACK • TB(${state.syzygyFileCount})",
+                                text = "TB(${state.syzygyFileCount})",
                                 color = AccentGreen,
                                 fontSize = 11.sp,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -119,13 +122,22 @@ fun LapisChessScreen(vm: ChessViewModel = viewModel()) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 10.dp, vertical = 4.dp),
+                .padding(horizontal = 10.dp, vertical = 2.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             // 1. Game Status & Telemetry Banner
             StatusAndTelemetryBar(state)
 
-            // 2. Top Player Strip
+            // 2. Analysis Engine Toggle + Line Count Selector Bar
+            AnalysisQuickControlsBar(
+                isAnalysisMode = state.playerSide == PlayerSide.ANALYSIS,
+                analysisEnabled = state.analysisEngineEnabled,
+                numLines = state.engineConfig.multiPv,
+                onToggleAnalysisEngine = vm::setAnalysisEngineEnabled,
+                onSelectNumLines = vm::setMultiPvCount
+            )
+
+            // 3. Top Player Strip
             val topIsWhite = state.boardFlipped
             PlayerBar(
                 name = if (topIsWhite) {
@@ -139,7 +151,7 @@ fun LapisChessScreen(vm: ChessViewModel = viewModel()) {
                 isThinking = state.isThinking && (SquareUtils.isWhiteToMove(state.currentFen) == topIsWhite)
             )
 
-            // 3. Evaluation Bar + Board
+            // 4. Evaluation Bar + Board
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -152,7 +164,7 @@ fun LapisChessScreen(vm: ChessViewModel = viewModel()) {
                     mateIn = state.evalMateIn,
                     fromSyzygy = state.fromSyzygy,
                     flipped = state.boardFlipped,
-                    modifier = Modifier.height(340.dp)
+                    modifier = Modifier.height(315.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 ChessBoardView(
@@ -169,7 +181,7 @@ fun LapisChessScreen(vm: ChessViewModel = viewModel()) {
                 )
             }
 
-            // 4. Bottom Player Strip
+            // 5. Bottom Player Strip
             val bottomIsWhite = !state.boardFlipped
             PlayerBar(
                 name = if (bottomIsWhite) {
@@ -183,14 +195,22 @@ fun LapisChessScreen(vm: ChessViewModel = viewModel()) {
                 isThinking = state.isThinking && (SquareUtils.isWhiteToMove(state.currentFen) == bottomIsWhite)
             )
 
-            // 5. Horizontal Move Tape
+            // 6. Multi-PV Engine Lines Panel (when lines are available)
+            if (state.multiPvLines.isNotEmpty()) {
+                MultiPvPanel(
+                    lines = state.multiPvLines.take(state.engineConfig.multiPv),
+                    onPlayFirstMove = { uci -> vm.playUserMove(uci) }
+                )
+            }
+
+            // 7. Horizontal Move Tape
             MoveHistoryStrip(state.moveHistory)
 
-            // 6. Bottom Controls
+            // 8. Bottom Controls
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 6.dp),
+                    .padding(bottom = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 FilledTonalButton(
@@ -284,6 +304,133 @@ fun LapisChessScreen(vm: ChessViewModel = viewModel()) {
 }
 
 @Composable
+private fun AnalysisQuickControlsBar(
+    isAnalysisMode: Boolean,
+    analysisEnabled: Boolean,
+    numLines: Int,
+    onToggleAnalysisEngine: (Boolean) -> Unit,
+    onSelectNumLines: (Int) -> Unit
+) {
+    Surface(
+        color = CardDark,
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = if (isAnalysisMode) "Analysis" else "Analyze",
+                    color = if (analysisEnabled) AccentGreen else TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(Modifier.width(6.dp))
+                Switch(
+                    checked = analysisEnabled,
+                    onCheckedChange = onToggleAnalysisEngine,
+                    modifier = Modifier.height(24.dp),
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = BgDark,
+                        checkedTrackColor = AccentGreen
+                    )
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text("Lines:", color = TextMuted, fontSize = 11.sp)
+                for (n in 1..5) {
+                    val selected = (numLines == n)
+                    Box(
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(if (selected) AccentGreen else Color(0xFF383531))
+                            .clickable { onSelectNumLines(n) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = n.toString(),
+                            color = if (selected) BgDark else TextPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MultiPvPanel(
+    lines: List<EnginePvLine>,
+    onPlayFirstMove: (String) -> Unit
+) {
+    val badgeColors = listOf(
+        Color(0xFF81B64C),
+        Color(0xFF4EA8DE),
+        Color(0xFFF4A261),
+        Color(0xFFB388EB),
+        Color(0xFF4DB6AC)
+    )
+    Surface(
+        color = CardDark,
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            lines.forEachIndexed { idx, line ->
+                val badgeColor = badgeColors[idx.coerceIn(0, badgeColors.lastIndex)]
+                val scoreText = String.format("%+.2f", line.scoreCp / 100.0)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = line.moves.isNotEmpty()) {
+                            line.moves.firstOrNull()?.let(onPlayFirstMove)
+                        },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(badgeColor)
+                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                    ) {
+                        Text(
+                            text = scoreText,
+                            color = BgDark,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = line.moves.take(8).joinToString(" "),
+                        color = TextPrimary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun StatusAndTelemetryBar(state: GameUiState) {
     Surface(
         color = CardDark,
@@ -291,7 +438,7 @@ private fun StatusAndTelemetryBar(state: GameUiState) {
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -310,7 +457,7 @@ private fun StatusAndTelemetryBar(state: GameUiState) {
             val stats = when {
                 state.fromSyzygy -> "Syzygy TB Hit"
                 info != null -> "d${info.depth}/${info.seldepth} • ${info.nodes}n • ${info.nps} nps"
-                else -> "batch=${state.engineConfig.batchSize} • c=${state.engineConfig.cPuct}"
+                else -> "batch=${state.engineConfig.batchSize} • lines=${state.engineConfig.multiPv}"
             }
             Text(
                 text = stats,
@@ -333,7 +480,7 @@ private fun PlayerBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 2.dp),
+            .padding(vertical = 1.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -345,10 +492,10 @@ private fun PlayerBar(
                     .background(if (isTurn) AccentGreen else Color(0xFF44413C))
             )
             Spacer(Modifier.width(8.dp))
-            Text(name, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Text(name, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             if (isThinking) {
                 Spacer(Modifier.width(8.dp))
-                Text("thinking...", color = AccentGreen, fontSize = 12.sp)
+                Text("thinking...", color = AccentGreen, fontSize = 11.sp)
             }
         }
 
@@ -365,8 +512,8 @@ private fun PlayerBar(
                     color = if (isTurn) AccentGreen else TextMuted,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                 )
             }
         }
@@ -384,7 +531,7 @@ private fun MoveHistoryStrip(moves: List<MoveRecord>) {
         shape = RoundedCornerShape(8.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .height(34.dp)
+            .height(30.dp)
     ) {
         Row(
             modifier = Modifier
@@ -460,6 +607,7 @@ private fun SettingsSheetContent(
     var baseMin by remember { mutableFloatStateOf(state.baseTimeMs / 60_000f) }
     var incSec by remember { mutableFloatStateOf(state.incrementMs / 1000f) }
     var batchSize by remember { mutableFloatStateOf(state.engineConfig.batchSize.toFloat()) }
+    var multiPv by remember { mutableFloatStateOf(state.engineConfig.multiPv.toFloat()) }
     var cPuct by remember { mutableFloatStateOf(state.engineConfig.cPuct) }
     var reuseTree by remember { mutableStateOf(state.engineConfig.reuseTree) }
     var useSyzygy by remember { mutableStateOf(state.engineConfig.useSyzygy) }
@@ -510,9 +658,12 @@ private fun SettingsSheetContent(
                 Slider(value = incSec, onValueChange = { incSec = it }, valueRange = 0f..15f, steps = 14)
             }
             SearchMode.ANALYSIS -> {
-                Text("Infinite analysis until stopped or Move tapped", color = TextMuted, fontSize = 12.sp)
+                Text("Infinite analysis until toggled off or Move tapped", color = TextMuted, fontSize = 12.sp)
             }
         }
+
+        Text("Principal Variation Lines: ${multiPv.roundToInt()} (1–5)", color = TextPrimary, fontSize = 13.sp)
+        Slider(value = multiPv, onValueChange = { multiPv = it }, valueRange = 1f..5f, steps = 3)
 
         Text("XNNPACK Batch Size: ${batchSize.roundToInt()} (max 15)", color = TextPrimary, fontSize = 13.sp)
         Slider(value = batchSize, onValueChange = { batchSize = it }, valueRange = 1f..15f, steps = 13)
@@ -560,7 +711,8 @@ private fun SettingsSheetContent(
                         cPuct = cPuct,
                         batchSize = batchSize.roundToInt().coerceIn(1, 15),
                         reuseTree = reuseTree,
-                        useSyzygy = useSyzygy
+                        useSyzygy = useSyzygy,
+                        multiPv = multiPv.roundToInt().coerceIn(1, 5)
                     )
                 )
             },

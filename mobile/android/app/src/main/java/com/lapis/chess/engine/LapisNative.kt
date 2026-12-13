@@ -16,7 +16,8 @@ object LapisNative {
             isMate: Boolean,
             mateIn: Int,
             tbhits: Long,
-            pv: String
+            pv: String,
+            multiPv: String
         )
     }
 
@@ -27,7 +28,8 @@ object LapisNative {
         cPuct: Float,
         batchSize: Int,
         reuseTree: Boolean,
-        useSyzygy: Boolean
+        useSyzygy: Boolean,
+        multiPv: Int
     ): Long
 
     @JvmStatic
@@ -39,7 +41,8 @@ object LapisNative {
         cPuct: Float,
         batchSize: Int,
         reuseTree: Boolean,
-        useSyzygy: Boolean
+        useSyzygy: Boolean,
+        multiPv: Int
     )
 
     @JvmStatic
