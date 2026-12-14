@@ -1053,6 +1053,14 @@ def create_app(settings: Settings):
     app = FastAPI(title="Lapis Studio", version="2.0", lifespan=lifespan)
     app.state.studio = studio
 
+    @app.middleware("http")
+    async def revalidate_assets(request, call_next):
+        """Never let a stale app.js/style.css survive a reload of the local GUI."""
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return response
+
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 

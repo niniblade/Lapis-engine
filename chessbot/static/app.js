@@ -1209,7 +1209,7 @@ els.multipvSelect.addEventListener("change", () => {
   els.multipvSelect.value = String(ui.multipv);
   setOption("MultiPV", ui.multipv);
   showToast(`MultiPV: ${ui.multipv} line${ui.multipv === 1 ? "" : "s"}`);
-  if (ui.state?.mode === "analysis" && !ui.gameOver) analyzeNow();
+  analyzeCurrent();
 });
 els.batchRange.addEventListener("input", () => setBatch(els.batchRange.value, false));
 els.batchRange.addEventListener("change", () => setBatch(els.batchRange.value, true));
@@ -1267,6 +1267,13 @@ function analyzeNow() {
 }
 
 els.analyzeBtn.addEventListener("click", analyzeNow);
+
+function analyzeCurrent() {
+  const s = ui.state;
+  if (!s || ui.gameOver || ui.thinking) return;
+  const ready = s.mode === "analysis" || (s.players || {})[s.turn] === "human";
+  if (ready) analyzeNow();
+}
 
 els.moveNowBtn.addEventListener("click", () => send({ type: "stop" }));
 els.moveNowBtn2.addEventListener("click", () => send({ type: "stop" }));
