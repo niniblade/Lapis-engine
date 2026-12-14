@@ -128,10 +128,33 @@ def principal_variation(board, root, move, max_len=10):
     return moves
 
 
+MAX_MULTIPV = 10
+
+
+def ranked_lines(board, root, k=1, max_len=10):
+    """Top-`k` root moves by visits -> ``[(move, root-side value, uci pv)]``.
+
+    MultiPV is derived from the single tree: children that were explored (but did
+    not win) already carry visits and a Q value, so no extra search is needed.
+    With ``k == 1`` this picks the same move as ``pick(root)`` (most visits).
+    """
+    children = root.children or {}
+    order = sorted(children.items(), key=lambda mc: (mc[1].n, mc[1].prior), reverse=True)
+    out = []
+    for move, node in order:
+        if node.n <= 0:                           # never-searched moves have no usable value
+            continue
+        pv = principal_variation(board, root, move, max_len=max_len) or [move.uci()]
+        out.append((move, -node.q(), pv))         # child.q() is the opponent's view
+        if len(out) >= max(1, int(k)):
+            break
+    return out
+
+
 class UciServer:
     def __init__(self, model, device, sims, c_puct, movetime=None, nodes=None, search="simple",
                  batch_size=16, reuse=True, dtype=None, syzygy_path=None, progress=False,
-                 ckpt=None, threaded=False):
+                 ckpt=None, threaded=False, multipv=1):
         """movetime is in SECONDS here (command-line convention); UCI `go movetime` is ms.
         search: "simple" (original MCTS) or "batched" (batched leaf evaluation).
         reuse:  keep the tree between `go` commands (the played line becomes the new root).
@@ -142,6 +165,7 @@ class UciServer:
         ckpt:   path of the loaded weights (advertised and hot-swappable via `setoption`).
         threaded: run `go` on a worker thread so `stop`/`isready` keep being processed
         (required for `go infinite`; the GUI and the `--async-search` CLI flag enable it).
+        multipv: number of engine lines to report (1 = the classic single best line).
         """
         self.syzygy_path = syzygy_path or None
         self.syzygy = SyzygyTablebase(self.syzygy_path) if self.syzygy_path else None
@@ -157,6 +181,7 @@ class UciServer:
         self.movetime = movetime
         self.nodes = nodes
         self.search_mode = search
+        self.multipv = max(1, min(MAX_MULTIPV, int(multipv)))
         self._sps = 1000.0                         # conservative sims/s, updated from `info nps`
         self._stop_event = threading.Event()
         self._search_thread: threading.Thread | None = None
@@ -236,6 +261,8 @@ class UciServer:
         emit(f"option name Cpuct type string default {self.mcts.c_puct:g}")
         emit(f"option name TreeReuse type check default "
              f"{'true' if self.mcts.reuse else 'false'}")
+        emit(f"option name MultiPV type spin default {self.multipv} "
+             f"min 1 max {MAX_MULTIPV}")
         emit("uciok")
 
     def _setoption(self, toks: list[str]):
@@ -255,6 +282,8 @@ class UciServer:
             self.set_cpuct(value)
         elif key == "treereuse":
             self.set_tree_reuse(value)
+        elif key == "multipv":
+            self.set_multipv(value)
         # Unknown options are ignored, as UCI requires.
 
     def set_syzygy_path(self, path: str | None):
@@ -336,6 +365,14 @@ class UciServer:
         if not enabled:
             self.mcts.clear_tree()
 
+    def set_multipv(self, value: str) -> None:
+        try:
+            k = int(value)
+        except (TypeError, ValueError):
+            emit(f"info string multipv {value!r} ignored")
+            return
+        self.multipv = max(1, min(MAX_MULTIPV, k))
+
     def _set_position(self, toks: list[str]):
         if toks and toks[0] == "startpos":
             self.board = chess.Board()
@@ -371,6 +408,17 @@ class UciServer:
         return allocate(self.board, g, default_movetime=self.movetime, default_nodes=self.nodes,
                         default_sims=self.mcts.sims, overhead=self._overhead(),
                         min_sims=MIN_SIMS)
+
+    @staticmethod
+    def _emit_info(depth, nodes, dt, value, pv, tbhits=0, multipv=None):
+        """One UCI `info` line; `multipv` is omitted for the classic single line."""
+        value = max(-0.999, min(0.999, value))
+        cp = int(400 * math.atanh(value))
+        tb = f" tbhits {tbhits}" if tbhits else ""
+        mp = f" multipv {multipv}" if multipv else ""
+        d = f" depth {depth}" if depth else ""
+        emit(f"info{d} nodes {nodes} time {int(dt * 1000)} nps {int(nodes / max(dt, 1e-6))} "
+             f"score cp {cp}{tb}{mp} pv {' '.join(pv)}")
 
     def _go(self, toks: list[str]):
         legal = list(self.board.legal_moves)
@@ -415,17 +463,17 @@ class UciServer:
                     return
                 last[0] = now
                 n_now = max(0, sum(c.n for c in (root.children or {}).values()) - before)
+                dt_now = max(now - t0, 1e-6)
+                tb_now = self.mcts.stats.get("tb_hits", 0) - tb_before
+                if self.multipv > 1:
+                    for idx, (_move, v_line, pv_line) in enumerate(
+                            ranked_lines(self.board, root, self.multipv), 1):
+                        self._emit_info(len(pv_line), n_now, dt_now, v_line, pv_line,
+                                        tb_now, idx)
+                    return
                 best_now = pick(root, 0.0)
                 pv = principal_variation(self.board, root, best_now)
-                depth = f" depth {len(pv)}" if pv else ""
-                v_now = max(-0.999, min(0.999, root.q()))
-                cp_now = int(400 * math.atanh(v_now))
-                tb_now = self.mcts.stats.get("tb_hits", 0) - tb_before
-                tbh = f" tbhits {tb_now}" if tb_now else ""
-                dt_now = max(now - t0, 1e-6)
-                emit(f"info{depth} nodes {n_now} time {int(dt_now * 1000)} "
-                     f"nps {int(n_now / dt_now)} score cp {cp_now}{tbh} "
-                     f"pv {' '.join(pv)}")
+                self._emit_info(len(pv) if pv else None, n_now, dt_now, root.q(), pv, tb_now)
 
         root = self.mcts.search(self.board, sims=sims, stop=stop, min_sims=budget.min_sims,
                                 batched=(self.search_mode == "batched"), early_stop=early,
@@ -442,13 +490,16 @@ class UciServer:
         elif n:
             self._sps = 0.7 * self._sps + 0.3 * (n / dt)
         best = pick(root, 0.0)
-        pv = principal_variation(self.board, root, best) or [best.uci()]
-        v = max(-0.999, min(0.999, root.q()))
-        cp = int(400 * math.atanh(v))
-        tb = f" tbhits {tb_hits}" if tb_hits else ""
-        depth = f" depth {1 if tb_root else len(pv)}"
-        emit(f"info{depth} nodes {n} time {int(dt * 1000)} nps {int(n / dt)} "
-             f"score cp {cp}{tb} pv {' '.join(pv)}")
+        if self.multipv > 1:
+            lines = ranked_lines(self.board, root, self.multipv)
+            if not lines:                          # e.g. a synthetic tablebase root
+                lines = [(best, root.q(), [best.uci()])]
+            for idx, (_move, v_line, pv_line) in enumerate(lines, 1):
+                self._emit_info(1 if tb_root else len(pv_line), n, dt, v_line, pv_line,
+                                tb_hits, idx)
+        else:
+            pv = principal_variation(self.board, root, best) or [best.uci()]
+            self._emit_info(1 if tb_root else len(pv), n, dt, root.q(), pv, tb_hits)
         emit(f"bestmove {best.uci()}")
 
 
@@ -457,6 +508,8 @@ def main():
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--sims", type=int, default=200, help="default simulations for a bare `go`")
     ap.add_argument("--cpuct", type=float, default=1.5)
+    ap.add_argument("--multipv", type=int, default=1,
+                    help="engine lines to report (1-10; MultiPV is derived from the tree)")
     ap.add_argument("--movetime", type=float, default=None,
                     help="default seconds per move for a bare `go` (overrides --sims)")
     ap.add_argument("--nodes", type=int, default=None)
@@ -487,7 +540,8 @@ def main():
     srv = UciServer(model, device, args.sims, args.cpuct, movetime=args.movetime,
                     nodes=args.nodes, search=args.search, batch_size=args.batch_size,
                     reuse=args.reuse, dtype=args.fp16, syzygy_path=syzygy_path,
-                    progress=args.progress, ckpt=args.ckpt, threaded=args.async_search)
+                    progress=args.progress, ckpt=args.ckpt, threaded=args.async_search,
+                    multipv=args.multipv)
     if syzygy_path is not None:
         if srv.syzygy is not None and srv.syzygy.enabled:
             kind = "WDL+DTZ" if srv.syzygy.has_dtz else "WDL"

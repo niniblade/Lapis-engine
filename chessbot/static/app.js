@@ -101,7 +101,8 @@ const els = {
   simsInput: $("#simsInput"), simsRange: $("#simsRange"), simsChips: $("#simsChips"),
   clockMin: $("#clockMin"), clockInc: $("#clockInc"), clockChips: $("#clockChips"),
   moveNowBtn2: $("#moveNowBtn2"),
-  ckptSelect: $("#ckptSelect"), searchModeSelect: $("#searchModeSelect"),
+  ckptSelect: $("#ckptSelect"), multipvSelect: $("#multipvSelect"),
+  searchModeSelect: $("#searchModeSelect"),
   batchInput: $("#batchInput"), batchRange: $("#batchRange"),
   cpuctInput: $("#cpuctInput"), treeReuseToggle: $("#treeReuseToggle"),
   engineSummary: $("#engineSummary"),
@@ -142,6 +143,7 @@ const ui = {
   state: null,
   engine: null,
   options: {},
+  multipv: 1,
   checkpoints: [],
   viewIndex: 0,
   liveIndex: 0,
@@ -457,16 +459,27 @@ function pvToTokens(fen, pv) {
 }
 
 function renderPV(info) {
-  const tokens = pvToTokens(info?.fen, info?.pv);
-  if (tokens.length === 0) { els.pvLine.textContent = "waiting for a search…"; return; }
-  const html = [];
-  for (const token of tokens) {
-    if (token.num) {
-      html.push(`<span class="pvnum">${token.num}${token.ellipsis ? "..." : "."}</span>`);
+  const lines = Array.isArray(info?.lines) && info.lines.length ? info.lines : [info];
+  const rows = [];
+  for (const line of lines) {
+    const tokens = pvToTokens(info?.fen, line?.pv);
+    if (tokens.length === 0) continue;
+    const view = evaluation({ ...info, ...line });
+    const html = [];
+    for (const token of tokens) {
+      if (token.num) {
+        html.push(`<span class="pvnum">${token.num}${token.ellipsis ? "..." : "."}</span>`);
+      }
+      html.push(`<span class="pvply" data-fen="${token.fen}">${token.san}</span>`);
     }
-    html.push(`<span class="pvply" data-fen="${token.fen}">${token.san}</span>`);
+    rows.push(`<div class="pv-row"><span class="pv-eval">${view ? view.text : ""}</span>`
+      + `<span class="pv-moves">${html.join(" ")}</span></div>`);
   }
-  els.pvLine.innerHTML = html.join(" ");
+  if (rows.length === 0) {
+    els.pvLine.innerHTML = `<span class="pv-empty">waiting for a search…</span>`;
+    return;
+  }
+  els.pvLine.innerHTML = rows.join("");
 }
 
 els.pvLine.addEventListener("click", (event) => {
@@ -499,7 +512,7 @@ function clearTelemetry() {
   els.mNps.textContent = "—";
   els.mTbhits.textContent = "0";
   els.mEval.textContent = "0.0";
-  els.pvLine.textContent = "waiting for a search…";
+  els.pvLine.innerHTML = `<span class="pv-empty">waiting for a search…</span>`;
   els.tbBadge.classList.add("hidden");
   updateEvalBar(0.5, "0.0");
   if (cg) cg.setAutoShapes([]);
@@ -932,13 +945,19 @@ function applyEngineState() {
   if (engine.search) els.searchModeSelect.value = engine.search;
   if (engine.batch_size !== undefined) setBatch(Number(engine.batch_size), false);
   if (engine.cpuct !== undefined) els.cpuctInput.value = engine.cpuct;
+  const lines = Number(engine.multipv ?? options.multipv ?? ui.multipv);
+  if (Number.isFinite(lines)) {
+    ui.multipv = Math.max(1, Math.min(10, Math.round(lines)));
+    els.multipvSelect.value = String(ui.multipv);
+  }
   if (engine.tree_reuse !== undefined) els.treeReuseToggle.checked = !!engine.tree_reuse;
   const tb = engine.syzygy || {};
   ui.syzygyAvailable = !!tb.available;
   ui.syzygyPath = tb.path || "";
   updateSyzygyUI();
   els.engineSummary.textContent = `${engine.search || "batched"} search · batch ${
-    engine.batch_size ?? 16} · cpuct ${Number(engine.cpuct ?? 1.5).toFixed(2)} · reuse ${
+    engine.batch_size ?? 16} · cpuct ${Number(engine.cpuct ?? 1.5).toFixed(2)} · ${
+    ui.multipv} line${ui.multipv === 1 ? "" : "s"} · reuse ${
     engine.tree_reuse === false ? "off" : "on"}`;
 }
 
@@ -1185,6 +1204,13 @@ els.topReload.addEventListener("click", () => {
 els.searchModeSelect.addEventListener("change", () => {
   setOption("SearchMode", els.searchModeSelect.value);
 });
+els.multipvSelect.addEventListener("change", () => {
+  ui.multipv = Math.max(1, Math.min(10, Number(els.multipvSelect.value) || 1));
+  els.multipvSelect.value = String(ui.multipv);
+  setOption("MultiPV", ui.multipv);
+  showToast(`MultiPV: ${ui.multipv} line${ui.multipv === 1 ? "" : "s"}`);
+  if (ui.state?.mode === "analysis" && !ui.gameOver) analyzeNow();
+});
 els.batchRange.addEventListener("input", () => setBatch(els.batchRange.value, false));
 els.batchRange.addEventListener("change", () => setBatch(els.batchRange.value, true));
 els.batchInput.addEventListener("change", () => setBatch(els.batchInput.value, true));
@@ -1227,7 +1253,7 @@ els.navPrev.addEventListener("click", () => goToPly(ui.viewIndex - 1));
 els.navNext.addEventListener("click", () => goToPly(ui.viewIndex + 1));
 els.navEnd.addEventListener("click", () => goToPly(ui.liveIndex));
 
-els.analyzeBtn.addEventListener("click", () => {
+function analyzeNow() {
   if (!ui.state) return;
   const infinite = ui.infinite || ui.budgetMode === "infinite";
   send({
@@ -1238,7 +1264,9 @@ els.analyzeBtn.addEventListener("click", () => {
   });
   if (infinite) ui.infinite = true;
   updateChrome();
-});
+}
+
+els.analyzeBtn.addEventListener("click", analyzeNow);
 
 els.moveNowBtn.addEventListener("click", () => send({ type: "stop" }));
 els.moveNowBtn2.addEventListener("click", () => send({ type: "stop" }));

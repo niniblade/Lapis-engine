@@ -6,8 +6,9 @@ once and stay warm across games.  The engine is driven over plain UCI.
 
 The studio exposes the full engine surface: every search budget (`go nodes`,
 `go movetime`, `go wtime/btime` and `go infinite`), every MCTS option at runtime
-(`setoption` for checkpoint, search mode, batch size, cpuct, tree reuse and Syzygy),
-and three board modes (human vs Lapis, Lapis vs Lapis and a free analysis board).
+(`setoption` for checkpoint, search mode, batch size, cpuct, tree reuse, MultiPV
+and Syzygy), and three board modes (human vs Lapis, Lapis vs Lapis and a free
+analysis board).
 
 Run:
     uv run python -m chessbot.gui_server
@@ -71,6 +72,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PIECE_NAMES = {chess.WHITE: "white", chess.BLACK: "black"}
 BUDGET_MODES = ("time", "sims", "clock", "infinite")
 GAME_MODES = ("hve", "eve", "analysis")
+MAX_MULTIPV = 10
 TERMINATION_REASONS = {
     chess.Termination.CHECKMATE: "checkmate",
     chess.Termination.STALEMATE: "stalemate",
@@ -509,22 +511,39 @@ class UciProcess:
         go: str,
         on_info: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> tuple[str | None, dict[str, Any]]:
-        """Run one search to completion, streaming each parsed `info` chunk."""
+        """Run one search to completion, streaming each parsed `info` chunk.
+
+        MultiPV lines are collected by their `multipv` index: the flat fields keep
+        the main line (multipv 1) for backward compatibility, and `lines` holds the
+        whole ranked set for the workbench.
+        """
         async with self.lock:
             await self._write(position)
             await self._write(go)
             info: dict[str, Any] = {}
+            lines: dict[int, dict[str, Any]] = {}
+
+            def merged() -> dict[str, Any]:
+                out = dict(info)
+                if lines:
+                    out["lines"] = [dict(lines[k], multipv=k) for k in sorted(lines)]
+                return out
+
             while True:
                 line = await self._readline()
                 if line.startswith("info "):
                     parsed = parse_info_line(line)
                     if parsed:
-                        info.update(parsed)
+                        index = int(parsed.get("multipv", 1))
+                        entry = {k: v for k, v in parsed.items() if k != "multipv"}
+                        lines[index] = entry
+                        if index == 1:
+                            info.update(entry)
                         if on_info is not None:
-                            await on_info(parsed)
+                            await on_info(merged())
                 elif line.startswith("bestmove"):
                     toks = line.split()
-                    return (toks[1] if len(toks) > 1 else None), info
+                    return (toks[1] if len(toks) > 1 else None), merged()
                 elif line == "uciok":              # late reply after a restart
                     continue
                 # anything else (readyok / info string) is harmless here
@@ -538,6 +557,7 @@ class Settings:
     search: str = "batched"
     batch_size: int = 16
     cpuct: float = 1.5
+    multipv: int = 1
     tree_reuse: bool = True
     device: str = "auto"
     host: str = "127.0.0.1"
@@ -553,6 +573,7 @@ class Settings:
                "--cpuct", str(self.cpuct),
                "--search", self.search,
                "--batch-size", str(self.batch_size),
+               "--multipv", str(max(1, min(MAX_MULTIPV, self.multipv))),
                "--progress", "--async-search"]
         cmd += ["--reuse" if self.tree_reuse else "--no-reuse"]
         if self.device and self.device.lower() != "auto":
@@ -567,6 +588,7 @@ class Settings:
             "search": self.search,
             "batch_size": self.batch_size,
             "cpuct": self.cpuct,
+            "multipv": self.multipv,
             "tree_reuse": self.tree_reuse,
             "device": self.device,
             "syzygy": {"available": syzygy_available(self.syzygy_path),
@@ -597,6 +619,7 @@ class Studio:
             "search_mode": settings.search,
             "batch_size": settings.batch_size,
             "cpuct": settings.cpuct,
+            "multipv": settings.multipv,
             "tree_reuse": settings.tree_reuse,
         }
 
@@ -972,6 +995,10 @@ class Studio:
             with contextlib.suppress(ValueError):
                 self.settings.cpuct = float(value)
                 self.options["cpuct"] = self.settings.cpuct
+        elif key == "multipv":
+            with contextlib.suppress(ValueError):
+                self.settings.multipv = max(1, min(MAX_MULTIPV, int(value)))
+                self.options["multipv"] = self.settings.multipv
         elif key == "treereuse":
             enabled = value.strip().lower() in ("1", "true", "yes", "on")
             self.settings.tree_reuse = enabled

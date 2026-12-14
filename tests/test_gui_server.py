@@ -188,6 +188,13 @@ def test_engine_command_enables_async_search_and_tree_reuse():
     assert "--no-reuse" in cmd
 
 
+def test_engine_command_passes_multipv_and_describe_reports_it():
+    settings = Settings(multipv=3)
+    cmd = settings.engine_command()
+    assert cmd[cmd.index("--multipv") + 1] == "3"
+    assert settings.describe()["multipv"] == 3
+
+
 def test_app_exposes_health_and_favicon_routes():
     import asyncio
     import json

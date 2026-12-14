@@ -7,15 +7,21 @@ import io
 import chess
 
 from chessbot import time_manager as T
-from chessbot.uci_server import UciServer, principal_variation, warmup
+from chessbot.uci_server import (MAX_MULTIPV, UciServer, principal_variation,
+                                 ranked_lines, warmup)
 
 
 class FakeNode:
     """Just enough of `search.Node` for the PV walker (no MCTS import needed)."""
 
-    def __init__(self, n: int = 1, children: dict | None = None):
+    def __init__(self, n: int = 1, children: dict | None = None, w: float = 0.0):
         self.n = n
+        self.w = w
+        self.prior = 0.0
         self.children = children or {}
+
+    def q(self):
+        return self.w / self.n if self.n else 0.0
 
 
 def test_principal_variation_follows_the_most_visited_path():
@@ -117,4 +123,47 @@ def test_uci_setoption_unknown_names_are_ignored():
         srv.handle("setoption name Unknown value 1")
         srv.handle("isready")
     assert "readyok" in out.getvalue()
+
+
+# ------------------------------------------------------------------ multipv ----
+def test_ranked_lines_orders_by_visits_and_flips_to_root_value():
+    uci = chess.Move.from_uci
+    root = FakeNode(children={
+        uci("e2e4"): FakeNode(6, w=3.0),           # q = +0.5 for Black -> -0.5 for White
+        uci("d2d4"): FakeNode(2, w=-1.0),          # q = -0.5 for Black -> +0.5 for White
+        uci("g1f3"): FakeNode(0, w=0.0),           # never searched: no usable line
+    })
+    lines = ranked_lines(chess.Board(), root, k=5)
+    assert [move.uci() for move, _v, _pv in lines] == ["e2e4", "d2d4"]
+    assert [round(v, 6) for _m, v, _pv in lines] == [-0.5, 0.5]
+    assert lines[0][2] == ["e2e4"]
+    assert len(ranked_lines(chess.Board(), root, k=1)) == 1
+
+
+def test_uci_multipv_option_is_advertised_and_clamped():
+    srv = UciServer(None, "cpu", 10, 1.5)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        srv._declare_options()
+    assert (f"option name MultiPV type spin default 1 min 1 max {MAX_MULTIPV}"
+            in out.getvalue())
+
+    srv.set_multipv("3")
+    assert srv.multipv == 3
+    srv.set_multipv("0")
+    assert srv.multipv == 1
+    srv.set_multipv("999")
+    assert srv.multipv == MAX_MULTIPV
+    srv.set_multipv("junk")
+    assert srv.multipv == MAX_MULTIPV
+
+
+def test_emit_info_only_tags_multipv_for_multiple_lines():
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        UciServer._emit_info(4, 120, 0.5, 0.2, ["e2e4", "e7e5"], 0, 2)
+        UciServer._emit_info(4, 120, 0.5, 0.2, ["e2e4"])
+    first, second = out.getvalue().splitlines()
+    assert " multipv 2 pv e2e4 e7e5" in first
+    assert "multipv" not in second and " pv e2e4" in second
 

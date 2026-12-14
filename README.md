@@ -242,13 +242,15 @@ What is in the UI:
   PV-arrow toggles.
 - **Live engine strip:** always visible above the tabs — evaluation (`+1.4`, `M3`, `TB Win` /
   `TB Draw`), depth, nodes, sims/s, TB hits, a clickable multi-move PV, and the **Infinite
-  analysis** switch (`Space`).
+  analysis** switch (`Space`). With MultiPV > 1 the strip stacks that many ranked lines, each with
+  its own evaluation; every move is still clickable for a position preview.
 - **Play:** Human vs Lapis, Lapis vs Lapis self-play, and a free Analysis board; a two-column move
   table with opening names, active-ply highlight, and the `|< < > >|` transport bar (flip,
   analyze, resign, copy PGN).
 - **Engine & Search:** unrestricted budgets — `go nodes` (1–50 000), `go movetime` (0.05–30 s),
   clock base + increment, and `go infinite` with **Move now**; runtime `setoption` for checkpoint,
-  search mode, batch size, cpuct and tree reuse; Syzygy and overlay toggles.
+  search mode, batch size, cpuct, tree reuse and **MultiPV 1–10 lines**; Syzygy and overlay
+  toggles.
 - **Board / FEN:** arbitrary FEN plus presets (start, KQ vs K, Lucena, Philidor, tactical
   middlegame), PGN import for stepping through a game, and the game-mode selector.
 - **Backend:** `/health` returns `{"status":"ok"}`, `/favicon.ico` serves the lapis-block icon

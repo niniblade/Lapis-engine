@@ -453,10 +453,25 @@ kbd {
   font: 12px/1.45 var(--font);
   color: var(--text);
   min-height: 18px;
-  max-height: 36px;
-  overflow: hidden;
+  max-height: 126px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: #4a463f transparent;
   word-break: break-word;
 }
+.pv-row { display: flex; align-items: baseline; gap: 6px; }
+.pv-row + .pv-row { margin-top: 2px; padding-top: 2px; border-top: 1px solid var(--line); }
+.pv-eval {
+  flex: 0 0 42px;
+  text-align: right;
+  font: 600 11px/1.5 var(--mono);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.pv-row:first-child .pv-eval { color: var(--bright); }
+.pv-moves { min-width: 0; }
+.pv-empty { color: var(--muted); }
 .strip-pv .pvply { color: var(--text); cursor: pointer; }
 .strip-pv .pvply:hover { color: var(--bright); background: var(--surface-2); }
 .strip-pv .pvnum { color: var(--dim); margin-right: 2px; }
