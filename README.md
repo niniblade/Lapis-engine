@@ -65,17 +65,17 @@ uv run python -m chessbot.preprocess --pgn data/raw/x.pgn.zst --use-eval
 uv run python -m chessbot.train --data data/processed --epochs 15 --compile
 
 # 2. Play / analysis / web GUI
-uv run python -m chessbot.play --ckpt checkpoints/dagger_round_03_from_base.pt --search batched --sims 800
-uv run python -m chessbot.gui2 --ckpt checkpoints/dagger_round_03_from_base.pt
-uv run python -m chessbot.gui_server --ckpt checkpoints/dagger_round_03_from_base.pt \
+uv run python -m chessbot.play --ckpt checkpoints/best.pt --search batched --sims 800
+uv run python -m chessbot.gui2 --ckpt checkpoints/best.pt
+uv run python -m chessbot.gui_server --ckpt checkpoints/best.pt \
     --search batched --batch-size 16 --syzygy-path assets/syzygy
 
 # 3. UCI engine (use in CuteChess, Arena, or any UCI GUI)
-uv run python -m chessbot.uci_server --ckpt checkpoints/dagger_round_03_from_base.pt \
+uv run python -m chessbot.uci_server --ckpt checkpoints/best.pt \
     --search batched --sims 800
 ```
 
-- **Checkpoints:** no pretrained weights are shipped in the repo and [Releases](https://github.com/niniblade/Lapis-engine/releases) hosts the Android APKs only. Run the data + train step to create `checkpoints/best.pt`, or use any usable local checkpoint. The play/GUI/UCI commands use `checkpoints/dagger_round_03_from_base.pt` (the strongest, DAgger round 03); after training from scratch, substitute `checkpoints/best.pt`.
+- **Checkpoints:** no pretrained weights are shipped in the repo and [Releases](https://github.com/niniblade/Lapis-engine/releases) hosts the Android APKs only. Run step 1 to generate  `checkpoints/best.pt`, or point --ckpt to any local checkpoint.
 - **Optional tables:** `scripts/download_syzygy.py --out assets/syzygy --pieces 3,4,5` (~984 MB).
 - **Android:** build from `mobile/android`; prebuilt APK on [Releases](https://github.com/niniblade/Lapis-engine/releases).
 
