@@ -11,12 +11,17 @@ Stockfish DAgger training, 3-4-5 piece Syzygy tablebases, analysis GUIs, **Lapis
 (local web GUI), and a native **Android app** (C++20 MCTS + ExecuTorch XNNPACK).
 
 <p align="center">
-  <img src="docs/gui.png" alt="Analysis board" height="360" />
+  <img src="docs/gui.png" alt="Lapis Studio web GUI" height="360" />
   <img src="docs/android.png?v=2" alt="Lapis Android app" height="360" />
 </p>
 <p align="center">
-  <img src="docs/gui2.png" alt="Lapis Studio web GUI" width="720" />
+  <img src="docs/skib.gif" alt="Lapis Studio demo" width="720" />
 </p>
+<p align="center"><sub>Lapis Studio web GUI demo</sub></p>
+<p align="center">
+  <img src="docs/gui2.png" alt="Analysis board (gui2.py)" width="720" />
+</p>
+<p align="center"><sub>Pygame analysis board (<code>gui2.py</code>)</sub></p>
 
 ## Pipeline
 
